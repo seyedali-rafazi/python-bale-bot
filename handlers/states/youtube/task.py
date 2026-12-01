@@ -3,7 +3,8 @@
 import os
 import asyncio
 import logging
-from core.task_utils import get_file_size_async, remove_files_async
+import uuid
+from core.task_utils import async_temp_dir, get_file_size_async, remove_files_async
 from core.database import (
     is_vip,
     decrement_yt_downloads,
@@ -52,8 +53,10 @@ from core.yt_moderation import (
 )
 from .helpers import (
     ForwardStatus,
+    build_audio_filename,
     extract_yt_id,
     forward_file_id_to_user,
+    sanitize_youtube_filename_stem,
     send_cached_files,
     format_duration,
     format_size,
@@ -633,6 +636,27 @@ async def background_yt_download(
                             and isinstance(file_path, str)
                             and await asyncio.to_thread(os.path.exists, file_path)
                         ):
+                            raw_title = (info.get("title") if info else None) or ""
+                            raw_uploader = (info.get("uploader") if info else None) or ""
+                            audio_stem = sanitize_youtube_filename_stem(
+                                raw_title, fallback=video_id
+                            )
+                            audio_filename = build_audio_filename(
+                                raw_title, fallback=video_id
+                            )
+                            audio_title = (
+                                raw_title.strip()
+                                if raw_title.strip()
+                                and raw_title.strip() not in ("بدون عنوان", "Unknown", "unknown")
+                                else video_id
+                            )
+                            audio_performer = (
+                                raw_uploader.strip()
+                                if raw_uploader.strip()
+                                and raw_uploader.strip() not in ("ناشناس", "Unknown", "unknown")
+                                else "ربات دانلودر"
+                            )
+
                             # =====================
                             # cloud
                             # =====================
@@ -677,12 +701,13 @@ async def background_yt_download(
                                     update_progress_message()
                                 )
 
+                                s3_object_name = f"yt_{uuid.uuid4().hex[:8]}/{audio_filename}"
                                 try:
                                     if upload_to_s3_with_key is not None:
                                         if async_upload_to_s3_with_key is not None:
                                             s3_url, s3_key = await async_upload_to_s3_with_key(
                                                 file_path,
-                                                None,
+                                                s3_object_name,
                                                 progress_dict,
                                                 upload_fn=upload_to_s3_with_key,
                                             )
@@ -690,14 +715,14 @@ async def background_yt_download(
                                             s3_url, s3_key = await asyncio.to_thread(
                                                 upload_to_s3_with_key,
                                                 file_path,
-                                                None,
+                                                s3_object_name,
                                                 progress_dict,
                                             )
                                     else:
                                         s3_url = await asyncio.to_thread(
                                             upload_to_s3,
                                             file_path,
-                                            None,
+                                            s3_object_name,
                                             progress_dict,
                                         )
                                         s3_key = None
@@ -708,7 +733,7 @@ async def background_yt_download(
                                 progress_dict["is_finished"] = True
 
                                 if s3_url:
-                                    file_name = os.path.basename(file_path)
+                                    file_name = audio_filename
 
                                     await record_cloud_upload(
                                         chat_id,
@@ -753,7 +778,10 @@ async def background_yt_download(
                                         audio_file_id = await upload_audio_to_storage_once(
                                             context=context,
                                             file_path=file_path,
-                                            caption=f"🎵 {info.get('title') if info else video_id}",
+                                            caption=f"🎵 {audio_title}",
+                                            filename=audio_filename,
+                                            title=audio_title,
+                                            performer=audio_performer,
                                         )
 
                                         fwd_status = await forward_file_id_to_user(
@@ -767,7 +795,7 @@ async def background_yt_download(
                                                 channel_name=info.get("uploader") if info else None,
                                                 yt_video_id=video_id,
                                                 format_type="audio",
-                                                quality="best",
+                                                quality="bestaudio",
                                                 uploaded_at=uploaded_at_from_video_info(info),
                                             )
                                             if fwd_status == ForwardStatus.OK:
@@ -789,40 +817,34 @@ async def background_yt_download(
                                         chat_id=chat_id,
                                         text="📦 در حال ساخت ZIP و تقسیم به پارت‌های 50MB...",
                                     )
-                                    zip_basename = f"youtube_audio_{video_id}"
-                                    (
-                                        zip_parts,
-                                        archive_basename,
-                                        split_method,
-                                    ) = await asyncio.to_thread(
-                                        build_zip_and_split,
-                                        file_path,
-                                        os.path.dirname(file_path) or ".",
-                                        zip_basename,
-                                        50 * 1024 * 1024,
-                                    )
-                                    zip_artifacts.extend(zip_parts)
-                                    if split_method == "concat":
-                                        full_zip = os.path.join(
-                                            os.path.dirname(file_path) or ".",
-                                            f"{archive_basename}.zip",
+                                    async with async_temp_dir(prefix="yt_audio_zip_") as zip_tmp_dir:
+                                        (
+                                            zip_parts,
+                                            archive_basename,
+                                            split_method,
+                                        ) = await asyncio.to_thread(
+                                            build_zip_and_split,
+                                            file_path,
+                                            zip_tmp_dir,
+                                            audio_stem,
+                                            50 * 1024 * 1024,
+                                            None,
+                                            audio_filename,
                                         )
-                                        if await asyncio.to_thread(os.path.isfile, full_zip):
-                                            zip_artifacts.append(full_zip)
 
-                                    await process_and_send_document_parts(
-                                        context,
-                                        chat_id,
-                                        zip_parts,
-                                        label=f"Audio ID: {video_id}",
-                                        cache_key=cache_key,
-                                        archive_basename=archive_basename,
-                                        split_method=split_method,
-                                        video_id=video_id,
-                                        title=info.get("title") if info else None,
-                                        channel_name=info.get("uploader") if info else None,
-                                        uploaded_at=uploaded_at_from_video_info(info),
-                                    )
+                                        await process_and_send_document_parts(
+                                            context,
+                                            chat_id,
+                                            zip_parts,
+                                            label=f"🎵 {audio_title}",
+                                            cache_key=cache_key,
+                                            archive_basename=archive_basename,
+                                            split_method=split_method,
+                                            video_id=video_id,
+                                            title=info.get("title") if info else None,
+                                            channel_name=info.get("uploader") if info else None,
+                                            uploaded_at=uploaded_at_from_video_info(info),
+                                        )
 
                         else:
                             await _safe_notify("❌ دانلود شکست خورد.")

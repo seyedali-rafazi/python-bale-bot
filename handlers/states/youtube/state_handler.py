@@ -11,9 +11,9 @@ from telegram.ext import ContextTypes
 from core.state_manager import set_state
 from core.constants import BTN_YT_VIDEO, BTN_YT_AUDIO, BTN_BACK, is_s3_enabled
 from core.keyboards import (
+    get_main_menu_keyboard,
     get_yt_format_keyboard,
     get_yt_delivery_keyboard,
-    get_yt_quality_telegram_keyboard,
 )
 from services.youtube import async_search_yt_videos, get_video_info_cached
 from core.yt_moderation import (
@@ -25,14 +25,15 @@ from core.yt_moderation import (
 )
 from .callbacks import (
     DELIVERY_PROMPT_TEXT,
-    _quality_prompt,
     build_yt_destination_keyboard,
     create_yt_link_session,
+    start_yt_audio_download,
 )
 from .helpers import check_user_limit
 
 
 async def _send_yt_post_format_prompt(
+    context: ContextTypes.DEFAULT_TYPE,
     message,
     chat_id: str,
     url: str,
@@ -79,29 +80,34 @@ async def _send_yt_post_format_prompt(
         )
         return
 
+    # دانلود صوتی (MP3): بدون پرسیدن کیفیت ویدیو مستقیماً وارد صف دانلود می‌شود
     if use_token:
-        token = create_yt_link_session(
+        await message.reply_text(
+            "✅ درخواست دانلود صوتی (MP3) ثبت شد. در حال انتقال به صف دانلود..."
+        )
+        await start_yt_audio_download(
+            context,
             chat_id,
-            yt_url=url,
-            format_type=format_type,
-            step="waiting_yt_quality",
+            url,
             destination="telegram",
-            delivery_mode="zip",
+            token=None,
+            finish_session=False,
+            send_main_menu=False,
         )
     else:
-        token = None
-        set_state(
-            chat_id,
-            "waiting_yt_quality",
-            yt_url=url,
-            format=format_type,
-            destination="telegram",
-            delivery_mode="zip",
+        await message.reply_text(
+            "✅ درخواست دانلود صوتی (MP3) ثبت شد. در حال انتقال به صف دانلود...",
+            reply_markup=get_main_menu_keyboard(),
         )
-    await message.reply_text(
-        _quality_prompt(format_type),
-        reply_markup=get_yt_quality_telegram_keyboard(token=token),
-    )
+        await start_yt_audio_download(
+            context,
+            chat_id,
+            url,
+            destination="telegram",
+            token=None,
+            finish_session=True,
+            send_main_menu=False,
+        )
 
 
 async def handle_youtube_state(
@@ -320,7 +326,7 @@ async def handle_youtube_state(
 
         set_state(chat_id, "waiting_yt_link", format=dl_format)
         await _send_yt_post_format_prompt(
-            update.message, chat_id, text, dl_format, use_token=True
+            context, update.message, chat_id, text, dl_format, use_token=True
         )
         return
 
@@ -348,6 +354,6 @@ async def handle_youtube_state(
         format_type = "video" if text == BTN_YT_VIDEO else "audio"
 
         await _send_yt_post_format_prompt(
-            update.message, chat_id, url, format_type, use_token=False
+            context, update.message, chat_id, url, format_type, use_token=False
         )
         return

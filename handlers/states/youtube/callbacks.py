@@ -101,6 +101,42 @@ def _quality_prompt(format_type: str) -> str:
     return "🎥 کیفیت ویدیو را انتخاب کنید (محدودیت: 1 گیگابایت):"
 
 
+async def start_yt_audio_download(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: str,
+    url: str,
+    destination: str = "telegram",
+    *,
+    token: str | None = None,
+    finish_session: bool = True,
+    send_main_menu: bool = False,
+) -> None:
+    if finish_session:
+        _finish_yt_session(chat_id, token)
+
+    if send_main_menu:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="🔙 بازگشت به منوی اصلی",
+            reply_markup=get_main_menu_keyboard(),
+        )
+
+    await increment_yt_downloads(chat_id)
+
+    track_task(
+        background_yt_download(
+            context,
+            url,
+            chat_id,
+            "audio",
+            destination,
+            quality="bestaudio",
+            delivery_mode="zip",
+        ),
+        name=f"yt_dl_{chat_id}",
+    )
+
+
 async def youtube_format_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -126,6 +162,15 @@ async def youtube_format_callback(
         )
         return
 
+    url = user_state.get("yt_url")
+    _save_yt_session(
+        chat_id,
+        token,
+        "processing_yt_format",
+        yt_url=url,
+        format=format_type,
+    )
+
     if not await check_user_limit(chat_id):
         _finish_yt_session(chat_id, token)
         await query.edit_message_text(
@@ -133,7 +178,6 @@ async def youtube_format_callback(
         )
         return
 
-    url = user_state.get("yt_url")
     if is_s3_enabled():
         _save_yt_session(
             chat_id,
@@ -164,18 +208,18 @@ async def youtube_format_callback(
         )
         return
 
-    _save_yt_session(
-        chat_id,
-        token,
-        "waiting_yt_quality",
-        yt_url=url,
-        format=format_type,
-        destination="telegram",
-        delivery_mode="zip",
-    )
+    _finish_yt_session(chat_id, token)
     await query.edit_message_text(
-        _quality_prompt(format_type),
-        reply_markup=get_yt_quality_telegram_keyboard(token=token),
+        "✅ درخواست دانلود صوتی (MP3) ثبت شد. در حال انتقال به صف دانلود..."
+    )
+    await start_yt_audio_download(
+        context,
+        chat_id,
+        url,
+        destination="telegram",
+        token=token,
+        finish_session=False,
+        send_main_menu=not token,
     )
 
 
@@ -227,6 +271,36 @@ async def youtube_destination_callback(
     else:
         destination = "telegram"
         delivery_mode = "zip"
+
+    if format_type == "audio":
+        _save_yt_session(
+            chat_id,
+            token,
+            "processing_yt_destination",
+            yt_url=url,
+            format=format_type,
+            destination=destination,
+        )
+        if not await check_user_limit(chat_id):
+            _finish_yt_session(chat_id, token)
+            await query.edit_message_text(
+                "❌ محدودیت دانلود روزانه شما به پایان رسیده است."
+            )
+            return
+        _finish_yt_session(chat_id, token)
+        await query.edit_message_text(
+            "✅ درخواست دانلود صوتی (MP3) ثبت شد. در حال انتقال به صف دانلود..."
+        )
+        await start_yt_audio_download(
+            context,
+            chat_id,
+            url,
+            destination=destination,
+            token=token,
+            finish_session=False,
+            send_main_menu=not token,
+        )
+        return
 
     if destination == "telegram" and format_type == "video":
         _save_yt_session(
@@ -323,7 +397,7 @@ async def youtube_quality_callback(update: Update, context: ContextTypes.DEFAULT
     parts = data.split("_", 2)
     quality = parts[1] if len(parts) >= 2 else ""
     token = parts[2] if len(parts) == 3 and parts[2] else None
-    if quality not in {"360", "480", "720", "1080", "best", "bestaudio"}:
+    if quality not in {"144", "240", "360", "480", "720", "1080", "best", "bestaudio"}:
         try:
             await query.answer("کیفیت نامعتبر است.")
         except Exception:

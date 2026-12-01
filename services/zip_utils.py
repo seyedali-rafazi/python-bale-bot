@@ -3,6 +3,7 @@ import os
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import zipfile
@@ -272,6 +273,7 @@ def _try_spanned_zip(
     zip_basename: str,
     max_part_bytes: int,
     password: str | None = None,
+    arcname: str | None = None,
 ) -> List[str] | None:
     """
     ساخت ZIP تقسیم‌شده استاندارد با zip -s (قابل باز شدن در 7-Zip / WinRAR).
@@ -290,13 +292,27 @@ def _try_spanned_zip(
         except OSError:
             pass
 
+    alias_dir: str | None = None
+    zip_target = input_path
     try:
+        if arcname and os.path.basename(input_path) != arcname:
+            try:
+                alias_dir = tempfile.mkdtemp(prefix="zip_alias_", dir=os.path.dirname(input_path) or None)
+                alias_path = os.path.join(alias_dir, os.path.basename(arcname))
+                os.link(input_path, alias_path)
+                zip_target = alias_path
+            except OSError:
+                if alias_dir:
+                    shutil.rmtree(alias_dir, ignore_errors=True)
+                    alias_dir = None
+                zip_target = input_path
+
         cmd = [zip_cmd, "-j"]
         if password:
             cmd.extend(["-P", password])
-        if _is_incompressible(input_path):
+        if _is_incompressible(zip_target):
             cmd.append("-0")
-        cmd.extend([f"-s{mb}m", archive_zip, input_path])
+        cmd.extend([f"-s{mb}m", archive_zip, zip_target])
         with _ZIP_SUBPROC_SEM:
             proc = subprocess.run(
                 cmd,
@@ -322,6 +338,9 @@ def _try_spanned_zip(
             except OSError:
                 pass
         return None
+    finally:
+        if alias_dir:
+            shutil.rmtree(alias_dir, ignore_errors=True)
 
 
 _STREAM_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB streaming buffer
@@ -442,6 +461,7 @@ def build_zip_and_split(
     zip_basename: str,
     max_part_bytes: int,
     password: str | None = None,
+    arcname: str | None = None,
 ) -> ZipSplitResult:
     """
     Returns (part_paths_ordered, archive_basename, split_method).
@@ -467,7 +487,12 @@ def build_zip_and_split(
     if input_size > max_part_bytes and (_is_incompressible(input_path) or input_size > max_part_bytes * 2):
         spanned_already_tried = True
         spanned = _try_spanned_zip(
-            input_path, out_dir, archive_basename, max_part_bytes, password=password
+            input_path,
+            out_dir,
+            archive_basename,
+            max_part_bytes,
+            password=password,
+            arcname=arcname,
         )
         if spanned:
             method = "single" if len(spanned) == 1 else "spanned"
@@ -475,7 +500,12 @@ def build_zip_and_split(
 
     # 3. Build a standard, valid single ZIP
     zip_path = os.path.join(out_dir, f"{archive_basename}.zip")
-    make_zip_single(input_path=input_path, zip_path=zip_path, password=password)
+    make_zip_single(
+        input_path=input_path,
+        zip_path=zip_path,
+        arcname=arcname,
+        password=password,
+    )
 
     # If the clean ZIP fits in a single part, return it directly!
     if os.path.getsize(zip_path) <= max_part_bytes:
@@ -492,7 +522,12 @@ def build_zip_and_split(
             backup_zip = None
 
         spanned = _try_spanned_zip(
-            input_path, out_dir, archive_basename, max_part_bytes, password=password
+            input_path,
+            out_dir,
+            archive_basename,
+            max_part_bytes,
+            password=password,
+            arcname=arcname,
         )
         if spanned and len(spanned) > 1:
             if backup_zip and os.path.isfile(backup_zip):

@@ -214,7 +214,7 @@ def _estimate_format_sizes_from_formats(formats: list, duration: float | int | N
     if best_audio_size:
         sizes["bestaudio"] = best_audio_size
 
-    for q_str in ("360", "480", "720", "1080"):
+    for q_str in ("144", "240", "360", "480", "720", "1080"):
         max_h = int(q_str)
         best_video_only: int | None = None
         best_vo_score = (-1, -1, -1.0)
@@ -294,6 +294,20 @@ def _normalize_format_selector(format_selector) -> str:
             return "135+140/bestvideo[height<=480]+bestaudio/best[height<=480]"
         if quality == "360":
             return "134+140/bestvideo[height<=360]+bestaudio/best[height<=360]"
+        if quality == "240":
+            return (
+                "133+140/"
+                "bestvideo[height<=240]+bestaudio/best[height<=240]/"
+                "bestvideo[width<=240]+bestaudio/best[width<=240]/"
+                "worstvideo+bestaudio/worst"
+            )
+        if quality == "144":
+            return (
+                "160+140/"
+                "bestvideo[height<=144]+bestaudio/best[height<=144]/"
+                "bestvideo[width<=144]+bestaudio/best[width<=144]/"
+                "worstvideo+bestaudio/worst"
+            )
         return (
             f"bv*[height<={quality}][ext=mp4]+ba[ext=m4a]/"
             f"bv*[height<={quality}]+ba/"
@@ -585,27 +599,7 @@ def get_video_filesize(
     گرفتن حجم فایل قبل دانلود
     """
 
-    if isinstance(format_selector, str) and format_selector.isdigit():
-        quality = format_selector
-
-        if quality == "720":
-            format_selector = (
-                "136+140/bestvideo[height<=720]+bestaudio/best[height<=720]"
-            )
-        elif quality == "480":
-            format_selector = (
-                "135+140/bestvideo[height<=480]+bestaudio/best[height<=480]"
-            )
-        elif quality == "360":
-            format_selector = (
-                "134+140/bestvideo[height<=360]+bestaudio/best[height<=360]"
-            )
-        else:
-            format_selector = (
-                f"bv*[height<={quality}][ext=mp4]+ba[ext=m4a]/"
-                f"bv*[height<={quality}]+ba/"
-                f"b[height<={quality}]"
-            )
+    format_selector = _normalize_format_selector(format_selector)
 
     cmd = _base_ytdlp_cmd()
 
@@ -1038,18 +1032,7 @@ def download_youtube_video(
     output_template = os.path.join(DOWNLOAD_DIR, f"%(id)s_{req_id}.%(ext)s")
 
     # 🎯 MAP QUALITY → EXACT GOOD COMBOS
-    if str(quality) == "720":
-        format_selector = "136+140/bestvideo[height<=720]+bestaudio/best[height<=720]"
-    elif str(quality) == "480":
-        format_selector = "135+140/bestvideo[height<=480]+bestaudio/best[height<=480]"
-    elif str(quality) == "360":
-        format_selector = "134+140/bestvideo[height<=360]+bestaudio/best[height<=360]"
-    else:
-        format_selector = (
-            f"bv*[height<={quality}][ext=mp4]+ba[ext=m4a]/"
-            f"bv*[height<={quality}]+ba/"
-            f"b[height<={quality}]"
-        )
+    format_selector = _normalize_format_selector(str(quality))
 
     cmd = _base_ytdlp_cmd()
 
@@ -1121,6 +1104,7 @@ def download_youtube_audio(video_id_or_url: str, max_filesize=MAX_DOWNLOAD_SIZE)
             "mp3",
             "--audio-quality",
             "192K",
+            "--embed-metadata",
             "--max-filesize",
             str(max_filesize),
             "-o",
@@ -1245,6 +1229,7 @@ async def async_download_youtube_audio(
             "mp3",
             "--audio-quality",
             "192K",
+            "--embed-metadata",
             "--max-filesize",
             str(max_filesize),
             "-o",

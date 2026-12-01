@@ -51,7 +51,56 @@ def parse_format_from_cache_key(cache_key: str) -> str:
     return "video_zip"
 
 
+_PLACEHOLDER_YT_TITLES = frozenset({"بدون عنوان", "unknown", "untitled"})
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def sanitize_youtube_filename_stem(
+    title: str | None,
+    fallback: str = "audio",
+    max_len: int = 80,
+) -> str:
+    """Build a clean, cross-platform filename stem from a YouTube video title."""
+    def _clean(raw: str | None) -> str:
+        text = (raw or "").strip()
+        if not text or text.lower() in _PLACEHOLDER_YT_TITLES:
+            return ""
+        text = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", text)
+        text = re.sub(r"\s+", " ", text).strip(" .-_")
+        if len(text) > max_len:
+            text = text[:max_len].rstrip(" .-_")
+        if text.upper() in _WINDOWS_RESERVED_NAMES:
+            text = f"{text}_audio"
+        return text
+
+    return _clean(title) or _clean(fallback) or "audio"
+
+
+def build_audio_filename(
+    title: str | None,
+    fallback: str = "audio",
+    ext: str = ".mp3",
+) -> str:
+    stem = sanitize_youtube_filename_stem(title, fallback=fallback)
+    clean_ext = ext if ext.startswith(".") else f".{ext}"
+    if stem.lower().endswith(clean_ext.lower()):
+        return stem
+    return f"{stem}{clean_ext}"
+
+
 def parse_quality_from_cache_key(cache_key: str) -> str:
+    if (
+        "_audio_" in cache_key
+        or cache_key.endswith("_audio")
+        or cache_key.endswith("_bestaudio")
+    ):
+        return "bestaudio"
     parts = cache_key.split("_")
     for p in reversed(parts):
         if p.isdigit() and len(p) <= 4:
@@ -394,24 +443,37 @@ async def upload_video_to_storage_once(context, file_path: str, caption: str):
     return await run_storage_upload(_upload, label=f"storage video {file_path}")
 
 
-async def upload_audio_to_storage_once(context, file_path: str, caption: str):
+async def upload_audio_to_storage_once(
+    context,
+    file_path: str,
+    caption: str,
+    *,
+    filename: str | None = None,
+    title: str | None = None,
+    performer: str | None = None,
+):
     async def _upload():
         async with bounded_large_upload():
-            aud_file = await load_input_file(file_path)
+            aud_file = await load_input_file(file_path, filename=filename)
             try:
-                channel_msg = await context.bot.send_audio(
-                    chat_id=STORAGE_CHANNEL_ID,
-                    audio=aud_file,
-                    title="صوت یوتیوب",
-                    performer="ربات دانلودر",
-                    caption=caption,
+                send_kwargs = {
+                    "chat_id": STORAGE_CHANNEL_ID,
+                    "audio": aud_file,
+                    "title": (title or "صوت یوتیوب")[:200],
+                    "performer": (performer or "ربات دانلودر")[:100],
+                    "caption": caption,
                     **_STORAGE_UPLOAD_TIMEOUTS,
-                )
+                }
+                if filename:
+                    send_kwargs["filename"] = filename
+                channel_msg = await context.bot.send_audio(**send_kwargs)
                 return channel_msg.audio.file_id
             finally:
                 del aud_file
 
-    return await run_storage_upload(_upload, label=f"storage audio {file_path}")
+    return await run_storage_upload(
+        _upload, label=f"storage audio {filename or file_path}"
+    )
 
 
 async def process_and_send_video_parts(
