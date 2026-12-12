@@ -17,6 +17,7 @@ from core.state_manager import StateCache, get_state, clear_state
 from core.keyboards import get_main_menu_keyboard
 from core.database import log_upload_success
 from core.task_utils import bounded_large_upload, load_input_file, remove_file_async, remove_files_async, track_task
+from services.media_splitter import send_media_with_split
 from services.rate_limiter import user_action_lock
 import time
 
@@ -899,19 +900,35 @@ async def background_extract_audio(
             if mp3_path and await asyncio.to_thread(os.path.exists, mp3_path):
                 await status_msg.edit_text("📤 استخراج صوتی تکمیل شد! در حال ارسال...")
                 mp3_name = f"audio_{timestamp}.mp3"
-                async with bounded_large_upload():
-                    mp3_input = await load_input_file(mp3_path, filename=mp3_name)
+
+                async def _on_splitting(size_mb: float):
                     try:
-                        await context.bot.send_audio(
-                            chat_id=chat_id,
-                            audio=mp3_input,
-                            filename=mp3_name,
-                            title="استخراج شده از ویدیو",
-                            performer="ربات پردازش رسانه",
-                            caption="✅ صدای استخراج شده با موفقیت آماده شد!",
+                        await status_msg.edit_text(
+                            f"✂️ حجم فایل صوتی ({size_mb} مگابایت) بالای سقف مجاز بله است. در حال تقسیم به پارت‌های کوچک‌تر..."
                         )
-                    finally:
-                        del mp3_input
+                    except Exception:
+                        pass
+
+                async def _on_part(idx: int, total: int):
+                    try:
+                        await status_msg.edit_text(
+                            f"📤 در حال ارسال پارت {idx} از {total}..."
+                        )
+                    except Exception:
+                        pass
+
+                await send_media_with_split(
+                    context.bot,
+                    chat_id,
+                    mp3_path,
+                    media_type="audio",
+                    filename=mp3_name,
+                    title="استخراج شده از ویدیو",
+                    performer="ربات پردازش رسانه",
+                    caption="✅ صدای استخراج شده با موفقیت آماده شد!",
+                    on_splitting=_on_splitting,
+                    on_sending_part=_on_part,
+                )
                 
                 await log_upload_success("image_processing", chat_id)
                 

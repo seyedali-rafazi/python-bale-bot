@@ -52,10 +52,26 @@ BALE_URL = os.getenv("BALE_URL")
 
 BALE_LISTENING_PORT = os.getenv("BALE_LISTENING_PORT")
 
+_LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "ERROR").upper()
+_LOG_LEVEL = getattr(logging, _LOG_LEVEL_NAME, logging.ERROR)
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
+    level=_LOG_LEVEL,
 )
+
+for _noisy_logger in (
+    "httpx",
+    "httpcore",
+    "apscheduler",
+    "urllib3",
+    "aiohttp",
+    "telethon",
+    "telegram",
+    "telegram.ext",
+    "asyncio",
+):
+    logging.getLogger(_noisy_logger).setLevel(logging.ERROR)
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +367,34 @@ async def _flush_yt_views_job(context: ContextTypes.DEFAULT_TYPE = None):
         logger.exception("Periodic view/monitoring flush failed")
 
 
+async def global_error_handler(
+    update: object, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Log only errors encountered by users with user/chat context."""
+    err = context.error
+    if err is None:
+        return
+
+    if isinstance(update, Update):
+        user = update.effective_user
+        chat = update.effective_chat
+        user_id = user.id if user else None
+        chat_id = chat.id if chat else None
+        action = None
+        if update.callback_query:
+            action = f"callback:{update.callback_query.data}"
+        elif update.message:
+            action = (update.message.text or update.message.caption or "<media>")[:120]
+        logger.error(
+            "User error | user_id=%s | chat_id=%s | action=%r | error=%s",
+            user_id,
+            chat_id,
+            action,
+            err,
+            exc_info=err,
+        )
+
+
 def main():
     if not BALE_TOKEN:
         raise RuntimeError(
@@ -396,6 +440,7 @@ def main():
 
     from handlers import register_all_handlers
     register_all_handlers(application)
+    application.add_error_handler(global_error_handler)
 
     logger.info("✅ Bot Started")
 

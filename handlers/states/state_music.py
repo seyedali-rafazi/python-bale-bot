@@ -27,6 +27,7 @@ from core.state_manager import StateCache, clear_state
 from core.limits import get_limit
 from core.task_utils import bounded_large_upload, get_file_size_async, load_input_file, remove_file_async, remove_files_async, track_task
 from handlers.utils import safe_answer_query, safe_edit_or_reply
+from services.media_splitter import send_media_with_split
 from services.rate_limiter import user_action_lock
 from services.music import (
     async_search_track,
@@ -216,23 +217,40 @@ async def background_download_task(
                 # آپلود به بله
                 # ========================
                 else:
-                    async with bounded_large_upload():
-                        audio_input = await load_input_file(
-                            file_path, filename=f"{safe_filename}.mp3"
-                        )
+                    async def _on_splitting(size_mb: float):
                         try:
-                            await context.bot.send_audio(
+                            await context.bot.edit_message_text(
                                 chat_id=chat_id,
-                                audio=audio_input,
-                                title=title,
-                                performer=performer,
-                                filename=f"{safe_filename}.mp3",
-                                read_timeout=120,
-                                write_timeout=120,
-                                connect_timeout=60,
+                                message_id=status_msg.message_id,
+                                text=f"✂️ حجم فایل صوتی ({size_mb} مگابایت) بالای سقف مجاز بله است. در حال تقسیم به پارت‌های کوچک‌تر...",
                             )
-                        finally:
-                            del audio_input
+                        except BadRequest:
+                            pass
+
+                    async def _on_part(idx: int, total: int):
+                        try:
+                            await context.bot.edit_message_text(
+                                chat_id=chat_id,
+                                message_id=status_msg.message_id,
+                                text=f"📤 در حال ارسال پارت {idx} از {total}...",
+                            )
+                        except BadRequest:
+                            pass
+
+                    await send_media_with_split(
+                        context.bot,
+                        chat_id,
+                        file_path,
+                        media_type="audio",
+                        filename=f"{safe_filename}.mp3",
+                        title=title,
+                        performer=performer,
+                        read_timeout=120,
+                        write_timeout=120,
+                        connect_timeout=60,
+                        on_splitting=_on_splitting,
+                        on_sending_part=_on_part,
+                    )
 
                     # ثبت آمار پس از موفقیت
                     await increment_music_downloads(chat_id)
@@ -252,7 +270,7 @@ async def background_download_task(
                 await log_upload_failed("music", chat_id)
 
     except Exception as e:
-        print(f"Download/Upload Error: {e}")
+        logger.error("Music Download/Upload Error | user=%s | error=%s", chat_id, e, exc_info=True)
         try:
             await context.bot.send_message(
                 chat_id, "❌ خطایی در فرآیند دانلود یا ارسال رخ داد."

@@ -11,6 +11,7 @@ logger = logging.getLogger(__name__)
 from core.state_manager import clear_state, set_state
 from core.task_utils import bounded_large_upload, get_file_size_async, load_input_file, remove_file_async, track_task
 from core.constants import BTN_BACK
+from services.media_splitter import send_media_with_split
 from services.rate_limiter import user_action_lock
 from services.tiktok import (
     download_tiktok_video,
@@ -91,35 +92,36 @@ async def background_tt_download(
             await log_upload_failed("tiktok", user_id)
             return
 
-        file_size_bytes = await get_file_size_async(file_path)
-        if file_size_bytes > MAX_BALE_MEDIA_BYTES:
-            size_mb = round(file_size_bytes / (1024 * 1024), 1)
-            await _safe_edit_text(
-                status_msg,
-                f"❌ حجم ویدیو ({size_mb} مگابایت) از سقف مجاز پیام‌رسان بله (۵۰ مگابایت) بیشتر است.",
-            )
-            await log_upload_failed("tiktok", user_id)
-            return
-
         safe_title = _strip_hashtags(title) or "tiktok_video"
         display_name = f"{safe_title}.mp4" if not safe_title.endswith(".mp4") else safe_title
         caption = f"✅ {safe_title}"
 
         await _safe_edit_text(status_msg, "📤 ویدیو دانلود شد! در حال ارسال...")
 
-        async with bounded_large_upload():
-            vid_input = await load_input_file(file_path, filename=display_name)
-            try:
-                await context.bot.send_video(
-                    chat_id=chat_id,
-                    video=vid_input,
-                    filename=display_name,
-                    caption=caption,
-                    read_timeout=300,
-                    write_timeout=300,
-                )
-            finally:
-                del vid_input
+        async def _on_splitting(size_mb: float):
+            await _safe_edit_text(
+                status_msg,
+                f"✂️ حجم ویدیو ({size_mb} مگابایت) بالای سقف مجاز بله است. در حال تقسیم به پارت‌های کوچک‌تر...",
+            )
+
+        async def _on_part(idx: int, total: int):
+            await _safe_edit_text(
+                status_msg,
+                f"📤 در حال ارسال پارت {idx} از {total}...",
+            )
+
+        await send_media_with_split(
+            context.bot,
+            chat_id,
+            file_path,
+            media_type="video",
+            filename=display_name,
+            caption=caption,
+            read_timeout=300,
+            write_timeout=300,
+            on_splitting=_on_splitting,
+            on_sending_part=_on_part,
+        )
 
         await increment_tt_downloads(user_id)
 
@@ -129,7 +131,7 @@ async def background_tt_download(
             pass
 
     except Exception as e:
-        print(f"❌ TikTok Error: {e}")
+        logger.error("TikTok Error | user=%s | error=%s", user_id, e, exc_info=True)
         try:
             await context.bot.send_message(
                 chat_id=chat_id, text="❌ خطایی در پردازش رخ داد."

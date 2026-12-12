@@ -13,6 +13,11 @@ from handlers.utils import safe_answer_query, safe_edit_or_reply
 logger = logging.getLogger(__name__)
 _ig_link_cache = StateCache(max_capacity=2000, default_ttl=3600.0)
 from services.instagram import async_download_instagram
+from services.media_splitter import (
+    is_audio_path,
+    is_splittable_media_path,
+    send_media_with_split,
+)
 from services.rate_limiter import user_action_lock
 from core.database import (
     get_available_cloud_mb,
@@ -192,33 +197,52 @@ async def background_download_insta_link(
                     await log_upload_failed("instagram", chat_id)
 
             else:
-                file_size_bytes = await get_file_size_async(file_path)
-                if file_size_bytes > MAX_BALE_MEDIA_BYTES:
-                    size_mb = round(file_size_bytes / (1024 * 1024), 1)
-                    extra_hint = (
-                        "\nمی‌توانید برای ارسال فایل‌های بزرگ‌تر از گزینه «☁️ فضای ابری» استفاده کنید."
-                        if is_s3_enabled()
-                        else ""
-                    )
-                    await processing_msg.edit_text(
-                        f"❌ حجم فایل ({size_mb} مگابایت) از سقف مجاز پیام‌رسان بله (۵۰ مگابایت) بیشتر است.{extra_hint}"
-                    )
-                    await log_upload_failed("instagram", chat_id)
-                    return
+                if is_splittable_media_path(file_path):
+                    media_kind = "audio" if is_audio_path(file_path) else "video"
 
-                async with bounded_large_upload():
-                    media_input = await load_input_file(file_path)
-                    try:
-                        if file_path.endswith(".mp4"):
-                            await context.bot.send_video(
-                                chat_id=chat_id, video=media_input
-                            )
-                        else:
+                    async def _on_splitting(size_mb: float):
+                        await safe_edit_or_reply(
+                            processing_msg,
+                            f"✂️ حجم فایل ({size_mb} مگابایت) بالای سقف مجاز بله است. در حال تقسیم به پارت‌های کوچک‌تر...",
+                        )
+
+                    async def _on_part(idx: int, total: int):
+                        await safe_edit_or_reply(
+                            processing_msg,
+                            f"📤 در حال ارسال پارت {idx} از {total}...",
+                        )
+
+                    await send_media_with_split(
+                        context.bot,
+                        chat_id,
+                        file_path,
+                        media_type=media_kind,
+                        on_splitting=_on_splitting,
+                        on_sending_part=_on_part,
+                    )
+                else:
+                    file_size_bytes = await get_file_size_async(file_path)
+                    if file_size_bytes > MAX_BALE_MEDIA_BYTES:
+                        size_mb = round(file_size_bytes / (1024 * 1024), 1)
+                        extra_hint = (
+                            "\nمی‌توانید برای ارسال فایل‌های بزرگ‌تر از گزینه «☁️ فضای ابری» استفاده کنید."
+                            if is_s3_enabled()
+                            else ""
+                        )
+                        await processing_msg.edit_text(
+                            f"❌ حجم فایل ({size_mb} مگابایت) از سقف مجاز پیام‌رسان بله (۵۰ مگابایت) بیشتر است.{extra_hint}"
+                        )
+                        await log_upload_failed("instagram", chat_id)
+                        return
+
+                    async with bounded_large_upload():
+                        media_input = await load_input_file(file_path)
+                        try:
                             await context.bot.send_document(
                                 chat_id=chat_id, document=media_input
                             )
-                    finally:
-                        del media_input
+                        finally:
+                            del media_input
                 await log_upload_success("instagram", chat_id)
 
                 try:
@@ -238,7 +262,7 @@ async def background_download_insta_link(
         )
         await log_upload_failed("instagram", chat_id)
     except Exception as e:
-        print(f"Insta DL Error: {e}")
+        logger.error("Insta DL Error | user=%s | error=%s", chat_id, e, exc_info=True)
         await safe_edit_or_reply(processing_msg, "❌ خطای غیرمنتظره‌ای رخ داد.")
         await log_upload_failed("instagram", chat_id)
     finally:

@@ -643,7 +643,7 @@ def get_video_filesize(
 
         size = int(float(match.group(1)))
 
-        print(f"📦 Estimated size: {size / (1024 * 1024):.2f} MB")
+        logger.debug("Estimated size: %.2f MB", size / (1024 * 1024))
 
         return size
 
@@ -731,8 +731,7 @@ def _run_subprocess_and_capture(
     progress_dict=None,
     timeout_sec: int = YTDLP_DOWNLOAD_TIMEOUT_SEC,
 ):
-    print("Running command:")
-    print(" ".join(cmd))
+    logger.debug("Running command: %s", " ".join(cmd))
 
     process = subprocess.Popen(
         cmd,
@@ -779,9 +778,9 @@ def _run_subprocess_and_capture(
 
                     elif "Destination:" in line:
                         progress_dict["text"] = "📥 شروع دانلود..."
-                        print(line)
+                        logger.debug("%s", line)
                 elif not line.startswith("[download]"):
-                    print(line)
+                    logger.debug("%s", line)
 
         process.wait()
     finally:

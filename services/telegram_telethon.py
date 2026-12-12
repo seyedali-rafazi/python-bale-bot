@@ -29,6 +29,10 @@ from telegram.error import RetryAfter
 from core.state_manager import StateCache
 from core.task_utils import bounded_large_upload, get_file_size_async, load_input_file
 from services.ai import get_telethon_client
+from services.media_splitter import (
+    MAX_SPLITTABLE_MEDIA_BYTES,
+    send_media_with_split,
+)
 from services.telegram_public import MAX_MEDIA_BYTES
 
 logger = logging.getLogger(__name__)
@@ -95,6 +99,20 @@ def _filename_from_document(document) -> str:
     return f"file_{document.id}"
 
 
+def _is_splittable_telethon_media(message) -> bool:
+    media = getattr(message, "media", None)
+    if not isinstance(media, MessageMediaDocument) or not getattr(media, "document", None):
+        return False
+    doc = media.document
+    mime = (doc.mime_type or "").lower()
+    if mime.startswith("video/") or mime.startswith("audio/"):
+        return True
+    for attr in doc.attributes or []:
+        if isinstance(attr, (DocumentAttributeVideo, DocumentAttributeAudio)):
+            return True
+    return False
+
+
 async def _send_downloaded(
     bot,
     chat_id: str,
@@ -131,34 +149,42 @@ async def _send_downloaded(
                 isinstance(a, DocumentAttributeAudio) for a in (doc.attributes or [])
             )
             fname = _filename_from_document(doc)
+            mime = (doc.mime_type or "").lower()
+            if not is_video and mime.startswith("video/"):
+                is_video = True
+            if not is_audio and not is_voice and mime.startswith("audio/"):
+                is_audio = True
 
-            async def _send_doc_file(media_file):
-                if is_video:
-                    await bot.send_video(
-                        chat_id=chat_id, video=media_file, caption=cap, filename=fname
-                    )
-                elif is_voice:
-                    await bot.send_voice(chat_id=chat_id, voice=media_file, caption=cap)
-                elif is_audio and not is_voice:
-                    await bot.send_audio(
-                        chat_id=chat_id, audio=media_file, caption=cap, filename=fname
-                    )
-                else:
-                    await bot.send_document(
-                        chat_id=chat_id,
-                        document=media_file,
-                        filename=fname,
-                        caption=cap,
-                    )
+            if is_video or is_voice or is_audio:
+                media_kind = "video" if is_video else ("voice" if is_voice else "audio")
+                await send_media_with_split(
+                    bot,
+                    chat_id,
+                    path,
+                    media_type=media_kind,
+                    filename=fname,
+                    caption=cap,
+                )
+                return True
 
             async with bounded_large_upload():
                 media_file = await load_input_file(path, filename=fname)
                 try:
                     try:
-                        await _send_doc_file(media_file)
+                        await bot.send_document(
+                            chat_id=chat_id,
+                            document=media_file,
+                            filename=fname,
+                            caption=cap,
+                        )
                     except RetryAfter as exc:
                         await asyncio.sleep(max(1.0, float(exc.retry_after)) + 0.5)
-                        await _send_doc_file(media_file)
+                        await bot.send_document(
+                            chat_id=chat_id,
+                            document=media_file,
+                            filename=fname,
+                            caption=cap,
+                        )
                 finally:
                     del media_file
             return True
@@ -180,12 +206,16 @@ async def send_message_via_bot(bot, chat_id: str, message) -> bool:
     text = (message.message or message.text or "").strip()
     cap = text[:1024] if text else ""
 
+    splittable = _is_splittable_telethon_media(message)
+    effective_max_bytes = MAX_SPLITTABLE_MEDIA_BYTES if splittable else MAX_MEDIA_BYTES
+
     size = _media_size(message)
-    if size is not None and size > MAX_MEDIA_BYTES:
+    if size is not None and size > effective_max_bytes:
+        limit_mb = effective_max_bytes // (1024 * 1024)
         await _send_text_retry(
             bot,
             chat_id,
-            f"⚠️ این فایل ({size // (1024 * 1024)} مگابایت) بیش از ۵۰ مگابایت است.",
+            f"⚠️ این فایل ({size // (1024 * 1024)} مگابایت) بیش از {limit_mb} مگابایت است.",
         )
         if len(text) > 1024:
             await _send_text_retry(bot, chat_id, text)
@@ -212,11 +242,13 @@ async def send_message_via_bot(bot, chat_id: str, message) -> bool:
         if not temp_path or not await asyncio.to_thread(os.path.exists, temp_path):
             return False
 
-        if await get_file_size_async(temp_path) > MAX_MEDIA_BYTES:
+        downloaded_size = await get_file_size_async(temp_path)
+        if downloaded_size > effective_max_bytes:
+            limit_mb = effective_max_bytes // (1024 * 1024)
             await _send_text_retry(
                 bot,
                 chat_id,
-                "⚠️ فایل پس از دانلود بیش از ۵۰ مگابایت بود و ارسال نشد.",
+                f"⚠️ فایل پس از دانلود بیش از {limit_mb} مگابایت بود و ارسال نشد.",
             )
             if len(text) > 1024:
                 await _send_text_retry(bot, chat_id, text)

@@ -20,6 +20,11 @@ from core.task_utils import (
     stream_aiohttp_to_file,
 )
 from services.http_client import get_http_session
+from services.media_splitter import (
+    BALE_MEDIA_SPLIT_LIMIT_BYTES,
+    MAX_SPLITTABLE_MEDIA_BYTES,
+    send_media_with_split,
+)
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
 _TG_PUBLIC_DL_SEMAPHORE = asyncio.Semaphore(max(2, int(os.getenv("TG_PUBLIC_DL_CONCURRENT", "4"))))
@@ -261,10 +266,20 @@ async def _send_item(
     cap: str,
 ) -> tuple[bool, Optional[str]]:
     """Send one media item. Returns (sent, skip_reason)."""
-    if item.size_hint_bytes is not None and item.size_hint_bytes > MAX_MEDIA_BYTES:
+    splittable = item.kind in ("video", "audio", "voice")
+    effective_max_bytes = MAX_SPLITTABLE_MEDIA_BYTES if splittable else MAX_MEDIA_BYTES
+
+    if item.size_hint_bytes is not None and item.size_hint_bytes > effective_max_bytes:
         return False, "over_20mb"
 
-    if item.kind in ("photo", "video"):
+    can_try_direct_url = item.kind == "photo" or (
+        item.kind == "video"
+        and (
+            item.size_hint_bytes is None
+            or item.size_hint_bytes <= BALE_MEDIA_SPLIT_LIMIT_BYTES
+        )
+    )
+    if can_try_direct_url:
         async def _send_direct_url():
             if item.kind == "photo":
                 await bot.send_photo(
@@ -287,11 +302,26 @@ async def _send_item(
 
     temp_path = None
     try:
-        temp_path, err = await download_media(item.url, item.filename)
+        temp_path, err = await download_media(
+            item.url, item.filename, max_bytes=effective_max_bytes
+        )
         if err == "over_20mb":
             return False, "over_20mb"
         if not temp_path:
             return False, err or "send_failed"
+
+        if splittable:
+            await send_media_with_split(
+                bot,
+                chat_id,
+                temp_path,
+                media_type=item.kind,
+                filename=item.filename,
+                caption=cap or None,
+                read_timeout=120,
+                write_timeout=120,
+            )
+            return True, None
 
         send_kwargs = dict(
             chat_id=chat_id,
@@ -303,12 +333,6 @@ async def _send_item(
         async def _send_loaded(input_file):
             if item.kind == "photo":
                 await bot.send_photo(photo=input_file, **send_kwargs)
-            elif item.kind == "video":
-                await bot.send_video(video=input_file, **send_kwargs)
-            elif item.kind == "voice":
-                await bot.send_voice(voice=input_file, **send_kwargs)
-            elif item.kind == "audio":
-                await bot.send_audio(audio=input_file, **send_kwargs)
             else:
                 await bot.send_document(
                     document=input_file, filename=item.filename, **send_kwargs
