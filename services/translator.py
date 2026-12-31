@@ -68,40 +68,121 @@ def _translation_cache_key(source_lang: str, target_lang: str, clean_text: str) 
     return f"tr:{source_lang}:{target_lang}:{text_hash}"
 
 
+_gtx_thread_local = threading.local()
+
+
+def _google_gtx_translate_sync(
+    source_lang: str, target_lang: str, clean_text: str
+) -> str | None:
+    """Fast, reliable Google Translate GTX JSON endpoint (supports sl=auto and long POST payloads)."""
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {
+        "client": "gtx",
+        "sl": (source_lang or "auto").lower(),
+        "tl": (target_lang or "fa").lower(),
+        "dt": "t",
+    }
+
+    def _parse_gtx_json(data) -> str | None:
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            translated = "".join(
+                str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0]
+            ).strip()
+            return translated or None
+        return None
+
+    # Prefer primp (browser TLS fingerprint avoids Google 429 on VPS IPs)
+    try:
+        import primp
+
+        client = getattr(_gtx_thread_local, "primp_client", None)
+        if client is None:
+            client = primp.Client(impersonate="random", timeout=12.0)
+            _gtx_thread_local.primp_client = client
+        resp = client.post(url, params=params, data={"q": clean_text})
+        if resp.status_code == 200:
+            translated = _parse_gtx_json(resp.json())
+            if translated:
+                return translated
+    except Exception as e:
+        logger.debug("Google GTX (primp) failed: %s", e)
+
+    # Fallback to httpx / requests
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+    try:
+        import httpx
+
+        with httpx.Client(timeout=12.0, headers=headers) as hclient:
+            resp = hclient.post(url, params=params, data={"q": clean_text})
+            if resp.status_code == 200:
+                translated = _parse_gtx_json(resp.json())
+                if translated:
+                    return translated
+    except Exception as e:
+        logger.warning("Google GTX translation failed: %s", e)
+    return None
+
+
+def _is_valid_mymemory_result(result: str | None) -> bool:
+    if not result:
+        return False
+    upper = str(result).upper()
+    bad_markers = (
+        "MYMEMORY WARNING:",
+        "IS AN INVALID SOURCE LANGUAGE",
+        "IS AN INVALID TARGET LANGUAGE",
+        "QUERY LENGTH LIMIT EXCEEDED",
+        "PLEASE SELECT TWO DISTINCT LANGUAGES",
+    )
+    return not any(marker in upper for marker in bad_markers)
+
+
 def _translate_sync_no_cache(source_lang: str, target_lang: str, clean_text: str) -> str | None:
     """Execute blocking translation providers without redundant sync Redis I/O."""
     translated_result = None
 
-    # 1. Try Google Translator
-    try:
-        with _translator_lock:
-            translator = cached_translators.get((source_lang, target_lang))
-            if not translator:
-                translator = GoogleTranslator(
-                    source=source_lang, target=target_lang, proxies=proxies
-                )
-                cached_translators[(source_lang, target_lang)] = translator
-        result = translator.translate(clean_text)
-        if result and not str(result).startswith("Server Error:"):
-            translated_result = result
-        else:
-            logger.warning("Google translator returned server error or empty result, trying fallback...")
-    except Exception as e:
-        logger.warning("Google translation failed: %s, trying fallback...", e)
+    # 1. Try Google Translate GTX API first (fast, supports auto-detect, avoids /m 429)
+    translated_result = _google_gtx_translate_sync(source_lang, target_lang, clean_text)
 
-    # 2. Fallback to MyMemory Translator
-    if not translated_result and MyMemoryTranslator is not None:
+    # 2. Fallback to deep-translator GoogleTranslator
+    if not translated_result and GoogleTranslator is not None:
         try:
-            s = _lang_code_mymemory(source_lang)
-            t = _lang_code_mymemory(target_lang)
             with _translator_lock:
-                fallback_translator = _cached_mymemory.get((s, t))
-                if not fallback_translator:
-                    fallback_translator = MyMemoryTranslator(source=s, target=t, proxies=proxies)
-                    _cached_mymemory[(s, t)] = fallback_translator
-            result = fallback_translator.translate(clean_text)
-            if result and not str(result).startswith("MYMEMORY WARNING:"):
+                translator = cached_translators.get((source_lang, target_lang))
+                if not translator:
+                    translator = GoogleTranslator(
+                        source=source_lang, target=target_lang, proxies=proxies
+                    )
+                    cached_translators[(source_lang, target_lang)] = translator
+            result = translator.translate(clean_text)
+            if result and not str(result).startswith("Server Error:"):
                 translated_result = result
+            else:
+                logger.warning("Google translator returned server error or empty result, trying fallback...")
+        except Exception as e:
+            logger.warning("Google translation failed: %s, trying fallback...", e)
+
+    # 3. Fallback to MyMemory Translator (never pass 'auto' since MyMemory rejects it)
+    if not translated_result and MyMemoryTranslator is not None and len(clean_text) <= 500:
+        try:
+            effective_src = "en" if (source_lang or "").lower() == "auto" else source_lang
+            s = _lang_code_mymemory(effective_src)
+            t = _lang_code_mymemory(target_lang)
+            if s != t:
+                with _translator_lock:
+                    fallback_translator = _cached_mymemory.get((s, t))
+                    if not fallback_translator:
+                        fallback_translator = MyMemoryTranslator(source=s, target=t, proxies=proxies)
+                        _cached_mymemory[(s, t)] = fallback_translator
+                result = fallback_translator.translate(clean_text)
+                if _is_valid_mymemory_result(result):
+                    translated_result = result
         except Exception as e:
             logger.error("MyMemory fallback translation failed: %s", e)
 
