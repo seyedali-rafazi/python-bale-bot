@@ -135,3 +135,10 @@ BTN_RD_POST_LINK = "🔗 دانلود و خواندن پست (با لینک)"
 BTN_RD_SUBREDDIT = "🔥 پست‌های داغ ساب‌ردیت"
 BTN_RD_SEARCH = "🔍 جستجو در ردیت"
 
+# منوی ساندکلاد / SoundCloud
+BTN_SOUNDCLOUD = "🎧 ساندکلاد"
+BTN_SC_LINK = "🔗 دانلود با لینک (آهنگ/پلی‌لیست/آلبوم)"
+BTN_SC_SEARCH_TRACK = "🔍 جستجوی آهنگ و ریمیکس"
+BTN_SC_SEARCH_SET = "💿 جستجوی پلی‌لیست و آلبوم"
+
+

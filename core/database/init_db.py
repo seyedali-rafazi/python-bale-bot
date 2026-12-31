@@ -48,7 +48,9 @@ CREATE TABLE IF NOT EXISTS users (
     twitter_count INTEGER DEFAULT 0,
     twitter_date TEXT,
     reddit_count INTEGER DEFAULT 0,
-    reddit_date TEXT
+    reddit_date TEXT,
+    soundcloud_count INTEGER DEFAULT 0,
+    soundcloud_date TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_vip_expire
     ON users(vip_expire_date)
@@ -206,6 +208,8 @@ async def init_db():
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS twitter_date TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_count INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_date TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_count INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_date TEXT")
         await _ensure_float_cloud_columns(conn)
         await _ensure_trigram_indexes(conn)
         await conn.execute("DROP TABLE IF EXISTS user_youtube_archive")

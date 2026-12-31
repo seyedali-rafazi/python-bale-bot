@@ -26,6 +26,7 @@ from .state_telegram import handle_telegram_state
 from .state_tiktok import start_tiktok_link_download
 from .state_twitter import run_twitter_thread_reader, run_twitter_user_tweets
 from .state_reddit import run_reddit_post_link, run_reddit_subreddit
+from .state_soundcloud import run_soundcloud_link
 from .state_web_search import _download_and_send_webpage
 from .youtube.callbacks import create_yt_link_session
 from .youtube.helpers import check_user_limit
@@ -33,10 +34,11 @@ from .youtube.state_handler import handle_youtube_state
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 _BARE_KNOWN_URL_RE = re.compile(
-    r"(?:^|\s)((?:(?:www|m|vm|vt|music|mobile|old|new|np|sh)\.)?"
+    r"(?:^|\s)((?:(?:www|m|vm|vt|music|mobile|old|new|np|sh|on)\.)?"
     r"(?:youtube\.com|youtu\.be|instagram\.com|instagr\.am|tiktok\.com|"
     r"x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|"
     r"reddit\.com|redd\.it|"
+    r"soundcloud\.com|snd\.sc|"
     r"t\.me|telegram\.me|telegram\.dog|github\.com|kaggle\.com|"
     r"chromewebstore\.google\.com|chrome\.google\.com/webstore|"
     r"marketplace\.visualstudio\.com|addons\.mozilla\.org)"
@@ -249,6 +251,21 @@ def detect_link(text: str) -> DetectedLink | None:
         if sub:
             return DetectedLink("reddit_subreddit", url, sub)
 
+    # 3.7 SoundCloud (track / remix / playlist / album / short link)
+    if host in (
+        "soundcloud.com",
+        "www.soundcloud.com",
+        "m.soundcloud.com",
+        "on.soundcloud.com",
+        "snd.sc",
+        "www.snd.sc",
+    ) and path_parts:
+        from services.soundcloud import extract_soundcloud_url
+
+        sc_url = extract_soundcloud_url(url)
+        if sc_url:
+            return DetectedLink("soundcloud", sc_url, sc_url)
+
     # 4. Telegram (single post or public channel)
     if host in ("t.me", "telegram.me", "telegram.dog") and path_parts:
         if telegram_telethon.parse_message_link(url):
@@ -440,6 +457,10 @@ async def try_handle_smart_link(
 
     if kind == "reddit_subreddit":
         await run_reddit_subreddit(update, context, detected.target, chat_id, sort="hot")
+        return True
+
+    if kind == "soundcloud":
+        await run_soundcloud_link(update, context, detected.url, chat_id)
         return True
 
     if kind == "telegram_post":

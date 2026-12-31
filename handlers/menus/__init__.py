@@ -128,3 +128,10 @@ from .reddit import (
     btn_rd_search_req,
 )
 
+from .soundcloud import (
+    btn_soundcloud_req,
+    btn_sc_link_req,
+    btn_sc_search_track_req,
+    btn_sc_search_set_req,
+)
+

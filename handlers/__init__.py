@@ -91,6 +91,10 @@ from .menus import (
     btn_rd_post_link_req,
     btn_rd_subreddit_req,
     btn_rd_search_req,
+    btn_soundcloud_req,
+    btn_sc_link_req,
+    btn_sc_search_track_req,
+    btn_sc_search_set_req,
 )
 from .states import (
     process_state_input,
@@ -140,6 +144,7 @@ from handlers.states.state_book import book_callback_handler
 from handlers.states.state_software import software_callback_handler
 from handlers.states.state_twitter import handle_twitter_callback
 from handlers.states.state_reddit import handle_reddit_callback
+from handlers.states.state_soundcloud import handle_soundcloud_callback
 
 from .menus.cloud import (
     btn_buy_cloud_menu,
@@ -256,6 +261,10 @@ def register_all_handlers(application):
         BTN_RD_POST_LINK: btn_rd_post_link_req,
         BTN_RD_SUBREDDIT: btn_rd_subreddit_req,
         BTN_RD_SEARCH: btn_rd_search_req,
+        BTN_SOUNDCLOUD: btn_soundcloud_req,
+        BTN_SC_LINK: btn_sc_link_req,
+        BTN_SC_SEARCH_TRACK: btn_sc_search_track_req,
+        BTN_SC_SEARCH_SET: btn_sc_search_set_req,
         BTN_SUPPORT: btn_support_req,
         BTN_PROFILE: btn_profile_req,
         BTN_CLOUD_STORAGE: btn_cloud_storage_menu,
@@ -388,6 +397,12 @@ def register_all_handlers(application):
         CallbackQueryHandler(
             handle_reddit_callback,
             pattern=r"^rd_(media|cmts|tr|trc|txt|sub|srch)_",
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_soundcloud_callback,
+            pattern=r"^sc_(dl|cov|yt|spg|sflt|set|setpg|setzip|setzdest|sspg|ssflt)_",
         )
     )
 

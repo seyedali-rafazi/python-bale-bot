@@ -66,3 +66,24 @@ async def increment_reddit_usage(user_id) -> int:
         monitor_section="reddit",
         cache_service="reddit",
     )
+
+
+async def get_soundcloud_usage(user_id) -> int:
+    return await get_period_usage(
+        user_id,
+        "soundcloud_count",
+        "soundcloud_date",
+        get_tehran_today(),
+        cache_service="soundcloud",
+    )
+
+
+async def increment_soundcloud_usage(user_id) -> int:
+    return await increment_period_usage(
+        user_id,
+        "soundcloud_count",
+        "soundcloud_date",
+        get_tehran_today(),
+        monitor_section="soundcloud",
+        cache_service="soundcloud",
+    )

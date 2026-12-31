@@ -133,6 +133,7 @@ DOWNLOAD_CLEANUP_DIRS = [
     "kaggle_temp",
     "x_downloads",
     "reddit_downloads",
+    "sc_downloads",
 ]
 
 

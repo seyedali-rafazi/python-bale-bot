@@ -44,6 +44,7 @@ SECTION_LABELS = {
     "software":         "📦 نرم‌افزار",
     "twitter":          "𝕏 توییتر / X",
     "reddit":           "🟠 ردیت",
+    "soundcloud":       "🎧 ساندکلاد",
 }
 
 ALL_SECTIONS = list(SECTION_LABELS.keys())

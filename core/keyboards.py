@@ -19,7 +19,7 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_BUY_VIP),
         ],
         [KeyboardButton(BTN_DL_YOUTUBE)],
-        [KeyboardButton(BTN_DL_TIKTOK)],
+        [KeyboardButton(BTN_DL_TIKTOK), KeyboardButton(BTN_SOUNDCLOUD)],
         [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT), KeyboardButton(BTN_DL_INSTA)],
         [
             KeyboardButton(BTN_PINTEREST),
@@ -31,7 +31,6 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_PROGRAMMING),
             KeyboardButton(BTN_GOOGLE_SEARCH),
         ],
-        [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT)],
         [KeyboardButton(BTN_TRANSLATE), KeyboardButton(BTN_WEATHER)],
         [KeyboardButton(BTN_AI), KeyboardButton(BTN_IMAGE_PROCESSING)],
         [KeyboardButton(BTN_MUSIC)],
@@ -329,6 +328,16 @@ def get_reddit_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_RD_POST_LINK)],
         [KeyboardButton(BTN_RD_SUBREDDIT), KeyboardButton(BTN_RD_SEARCH)],
+        [KeyboardButton(BTN_BACK)],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+@lru_cache(maxsize=1)
+def get_soundcloud_menu_keyboard():
+    keyboard = [
+        [KeyboardButton(BTN_SC_LINK)],
+        [KeyboardButton(BTN_SC_SEARCH_TRACK), KeyboardButton(BTN_SC_SEARCH_SET)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

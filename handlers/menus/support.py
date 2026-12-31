@@ -71,6 +71,7 @@ async def btn_profile_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ig_count = summary.get("ig_count", 0)
     twitter_count = summary.get("twitter_count", 0)
     reddit_count = summary.get("reddit_count", 0)
+    soundcloud_count = summary.get("soundcloud_count", 0)
     gh_count = summary["gh_count"]
     web_count = summary["web_search_count"]
     ai_count = summary["ai_count"]
@@ -84,6 +85,7 @@ async def btn_profile_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ig_limit = get_limit("instagram_usage", is_vip)
     twitter_limit = get_limit("twitter_usage", is_vip)
     reddit_limit = get_limit("reddit_usage", is_vip)
+    soundcloud_limit = get_limit("soundcloud_usage", is_vip)
     gh_limit = get_limit("github_download", is_vip)
     web_limit = get_limit("web_search", is_vip)
     ai_limit = get_limit("ai_chat", is_vip)
@@ -125,6 +127,7 @@ async def btn_profile_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • اینستاگرام | استفاده: $ {ig_count} / {ig_limit} $
 • توییتر / X | استفاده: $ {twitter_count} / {twitter_limit} $
 • ردیت | استفاده: $ {reddit_count} / {reddit_limit} $
+• ساندکلاد | دانلود: $ {soundcloud_count} / {soundcloud_limit} $
 • گیت‌هاب | دانلود: $ {gh_count} / {gh_limit} $
 • تلگرام | دریافت: $ {tg_count} / {tg_limit} $
 • جستجوی وب | دانلود: $ {web_count} / {web_limit} $
