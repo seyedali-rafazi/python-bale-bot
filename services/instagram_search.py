@@ -2,20 +2,22 @@
 """
 High-scale Instagram Username (Latest Posts/Reels) & Global Search Service.
 
-Production best practices built-in:
-- Netscape cookie file parsing with mtime caching + optional multi-cookie pool rotation (IG_COOKIE_FILES).
-- L2 Redis cache (services.cache_service) with negative caching for missing/private profiles.
-- Singleflight / in-flight request coalescing so concurrent users searching the same query hit IG once.
-- Global concurrency semaphore + human-like pacing with jitter.
-- Circuit breaker on HTTP 429 / 401 / checkpoint_required / login_required to protect cookie accounts.
-- Per-user sliding/fixed-window rate limiting backed by Redis (with local LRU fallback).
-- Shared aiohttp connection pool (services.http_client) + optional proxy (IG_PROXY) + yt-dlp fallback.
+Architecture (2026 Instagram Web GraphQL):
+- Uses the bot's shared PlaywrightBrowserManager + heavy_chromium_semaphore so no extra Chromium
+  processes are spawned and RAM stays strictly bounded across Pinterest / SingleFile / IG Search.
+- Blocks images, media, fonts, and stylesheets for minimal bandwidth & fast ~2-4s lookups.
+- Intercepts Instagram's live `/api/graphql` responses (plus DOM link fallback) with early-exit
+  once `limit` items are collected.
+- Netscape cookie parser with mtime caching + multi-cookie round-robin pool (IG_COOKIE_FILES).
+- L2 Redis cache + negative caching for missing/private profiles.
+- Singleflight / in-flight request coalescing for concurrent identical queries.
+- Global concurrency semaphore + human-like pacing with jitter + per-cookie circuit breaker.
+- Per-user Redis rate limiting (with local LRU fallback).
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import random
@@ -23,14 +25,14 @@ import re
 import time
 import urllib.parse
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-import aiohttp
 from dotenv import load_dotenv
 
 from services.cache_service import cache_get, cache_set
-from services.http_client import get_http_session
+from services.chromium_workload import heavy_chromium_semaphore
+from services.playwright_browser_manager import get_browser_manager
 from services.redis_client import get_async_redis, mark_redis_failure
 
 load_dotenv()
@@ -42,7 +44,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_COOKIES_FILE = os.getenv("IG_COOKIES_FILE", "insta_cookies.txt")
 IG_API_MAX_CONCURRENT = max(1, int(os.getenv("IG_API_MAX_CONCURRENT", "2")))
 IG_API_MIN_INTERVAL_SEC = max(0.3, float(os.getenv("IG_API_MIN_INTERVAL_SEC", "1.2")))
-IG_API_TIMEOUT_SEC = max(5.0, float(os.getenv("IG_API_TIMEOUT_SEC", "15.0")))
+IG_PAGE_TIMEOUT_MS = max(10000, int(os.getenv("IG_PAGE_TIMEOUT_MS", "22000")))
+IG_GQL_WAIT_SEC = max(2.0, float(os.getenv("IG_GQL_WAIT_SEC", "6.0")))
 
 IG_PROFILE_CACHE_TTL = max(60, int(os.getenv("IG_PROFILE_CACHE_TTL", "900")))       # 15 min
 IG_SEARCH_CACHE_TTL = max(60, int(os.getenv("IG_SEARCH_CACHE_TTL", "1200")))        # 20 min
@@ -54,8 +57,6 @@ IG_CIRCUIT_AUTH_COOLDOWN_SEC = max(60.0, float(os.getenv("IG_CIRCUIT_AUTH_COOLDO
 IG_SEARCH_USER_MAX_PER_MIN = max(1, int(os.getenv("IG_SEARCH_USER_MAX_PER_MIN", "4")))
 IG_SEARCH_USER_WINDOW_SEC = max(10, int(os.getenv("IG_SEARCH_USER_WINDOW_SEC", "60")))
 
-_IG_WEB_APP_ID = "936619743392459"
-_IG_ASBD_ID = "129477"
 _IG_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -67,9 +68,11 @@ _PROFILE_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.)?instagram\.com/([a-zA-Z0-9._]{1,30})(?:[/?#]|$)",
     re.IGNORECASE,
 )
+_POST_HREF_RE = re.compile(r"/(p|reel)/([A-Za-z0-9_-]+)/?", re.IGNORECASE)
 _RESERVED_PATHS = frozenset(
     {"p", "reel", "reels", "stories", "explore", "accounts", "direct", "tv", "tags"}
 )
+_BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font", "stylesheet"})
 
 # =========================================================
 # Exceptions (clean separation for user-facing messages)
@@ -107,7 +110,7 @@ _ig_last_request_ts = 0.0
 _inflight_profiles: dict[str, asyncio.Task] = {}
 _inflight_searches: dict[str, asyncio.Task] = {}
 
-# Per-cookie-file circuit breaker & mtime cache
+
 @dataclass
 class _CookieBundle:
     path: str
@@ -115,6 +118,7 @@ class _CookieBundle:
     cookie_header: str
     csrftoken: str
     has_session: bool
+    pw_cookies: list[dict[str, Any]] = field(default_factory=list)
     cooldown_until: float = 0.0
     cooldown_reason: str = ""
 
@@ -127,6 +131,7 @@ _anon_bundle = _CookieBundle(
     cookie_header="",
     csrftoken="",
     has_session=False,
+    pw_cookies=[],
 )
 _no_cookie_warned = False
 
@@ -143,20 +148,8 @@ return count
 
 
 # =========================================================
-# Helpers: Proxy, Normalization, Formatting
+# Helpers: Normalization & Formatting
 # =========================================================
-
-
-def _get_ig_proxy() -> str | None:
-    proxy = (
-        os.getenv("IG_PROXY")
-        or os.getenv("HTTPS_PROXY")
-        or os.getenv("HTTP_PROXY")
-        or ""
-    ).strip()
-    if proxy and proxy.startswith(("http://", "https://")):
-        return proxy
-    return None
 
 
 def extract_instagram_username(raw: str) -> str | None:
@@ -187,7 +180,6 @@ def normalize_search_query(raw: str) -> str:
 def _slugify_hashtag(query: str) -> str:
     """Convert a search query into an Instagram-compatible hashtag slug."""
     q = query.lstrip("#").strip()
-    # Keep unicode letters/digits/underscore; remove spaces & punctuation
     q = re.sub(r"[^\w\u0600-\u06FF]+", "", q, flags=re.UNICODE)
     return q.lower()[:60]
 
@@ -252,7 +244,7 @@ async def check_ig_search_rate_limit(user_id: str | int) -> tuple[bool, int]:
 
     if len(_local_user_rate) > 5000:
         for _ in range(128):
-            k, ts = next(iter(_local_user_rate.items()))
+            _, ts = next(iter(_local_user_rate.items()))
             if not ts or ts[-1] < cutoff:
                 _local_user_rate.popitem(last=False)
             else:
@@ -290,20 +282,35 @@ def _parse_netscape_cookies(path: str) -> _CookieBundle | None:
         return cached
 
     cookies: dict[str, str] = {}
+    pw_cookies: list[dict[str, Any]] = []
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 line = line.strip()
                 if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
                     continue
-                if line.startswith("#HttpOnly_"):
+                http_only = line.startswith("#HttpOnly_")
+                if http_only:
                     line = line[len("#HttpOnly_"):]
                 parts = line.split("\t") if "\t" in line else line.split()
                 if len(parts) < 7:
                     continue
-                domain, _, _, _, _, name, value = parts[:7]
-                if "instagram.com" in domain.lower():
-                    cookies[name.strip()] = value.strip()
+                domain, _, cpath, secure, _exp, name, value = parts[:7]
+                if "instagram.com" not in domain.lower():
+                    continue
+                name = name.strip()
+                value = value.strip()
+                cookies[name] = value
+                pw_cookies.append(
+                    {
+                        "name": name,
+                        "value": value,
+                        "domain": domain.strip(),
+                        "path": cpath.strip() or "/",
+                        "httpOnly": http_only,
+                        "secure": secure.strip().upper() == "TRUE",
+                    }
+                )
     except OSError as e:
         logger.warning("Failed reading IG cookie file %s: %s", path, e)
         return None
@@ -318,6 +325,7 @@ def _parse_netscape_cookies(path: str) -> _CookieBundle | None:
         cookie_header=cookie_header,
         csrftoken=cookies.get("csrftoken", ""),
         has_session=bool(cookies.get("sessionid")),
+        pw_cookies=pw_cookies,
         cooldown_until=cached.cooldown_until if cached else 0.0,
         cooldown_reason=cached.cooldown_reason if cached else "",
     )
@@ -328,7 +336,7 @@ def _parse_netscape_cookies(path: str) -> _CookieBundle | None:
 def _acquire_cookie_bundle() -> _CookieBundle:
     """
     Select an available (non-cooled-down) cookie bundle using round-robin.
-    Falls back to anonymous web requests if no cookie file with sessionid exists.
+    Falls back to anonymous mode if no cookie file with sessionid exists.
     """
     global _cookie_rr_index, _no_cookie_warned
     paths = _get_cookie_file_paths()
@@ -353,7 +361,7 @@ def _acquire_cookie_bundle() -> _CookieBundle:
             _no_cookie_warned = True
             logger.warning(
                 "[IG Search] No authenticated IG cookie found (missing=%s, no_sessionid=%s). "
-                "Falling back to anonymous mode (rate-limited by Instagram).",
+                "Falling back to anonymous mode.",
                 missing_paths,
                 no_session_paths,
             )
@@ -375,7 +383,6 @@ def _acquire_cookie_bundle() -> _CookieBundle:
             _cookie_rr_index = (idx + 1) % n
             return candidate
 
-    # All cookie accounts are currently in cooldown
     soonest = min(bundles, key=lambda b: b.cooldown_until)
     if soonest.cooldown_reason == "auth":
         raise IGAuthError("نشست اینستاگرام نیاز به بررسی یا تمدید کوکی دارد.")
@@ -393,30 +400,6 @@ def _trip_bundle_cooldown(bundle: _CookieBundle, reason: str, duration_sec: floa
     )
 
 
-def _build_ig_headers(bundle: _CookieBundle, referer: str = "https://www.instagram.com/") -> dict[str, str]:
-    headers = {
-        "User-Agent": _IG_USER_AGENT,
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
-        "X-IG-App-ID": _IG_WEB_APP_ID,
-        "X-ASBD-ID": _IG_ASBD_ID,
-        "X-IG-WWW-Claim": "0",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": referer,
-        "Origin": "https://www.instagram.com",
-    }
-    if bundle.cookie_header:
-        headers["Cookie"] = bundle.cookie_header
-    if bundle.csrftoken:
-        headers["X-CSRFToken"] = bundle.csrftoken
-    return headers
-
-
-# =========================================================
-# Paced Low-Level HTTP Request to Instagram Web API
-# =========================================================
-
-
 async def _pace_ig_api() -> None:
     global _ig_last_request_ts
     async with _ig_pace_lock:
@@ -428,97 +411,8 @@ async def _pace_ig_api() -> None:
         _ig_last_request_ts = time.monotonic()
 
 
-async def _ig_api_get_json(
-    url: str,
-    *,
-    params: dict[str, Any] | None = None,
-    referer: str = "https://www.instagram.com/",
-) -> tuple[int, dict[str, Any] | None]:
-    """
-    Execute a paced, semaphore-bounded GET request to an Instagram Web API endpoint.
-    Automatically handles circuit breaking for 429 / 401 / checkpoint_required / login_required.
-    """
-    bundle = _acquire_cookie_bundle()
-    headers = _build_ig_headers(bundle, referer=referer)
-    proxy = _get_ig_proxy()
-
-    async with _IG_API_SEMAPHORE:
-        await _pace_ig_api()
-        session = await get_http_session()
-        kwargs: dict[str, Any] = {
-            "headers": headers,
-            "params": params,
-            "timeout": aiohttp.ClientTimeout(total=IG_API_TIMEOUT_SEC),
-            "allow_redirects": False,
-        }
-        if proxy:
-            kwargs["proxy"] = proxy
-
-        try:
-            async with session.get(url, **kwargs) as resp:
-                status = resp.status
-                location = resp.headers.get("Location", "")
-
-                # Redirect to login/challenge page
-                if status in (301, 302, 303, 307, 308):
-                    if "login" in location.lower() or "challenge" in location.lower():
-                        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
-                        raise IGAuthError("کوکی اینستاگرام منقضی شده یا نیاز به ورود مجدد دارد.")
-                    return status, None
-
-                if status == 429:
-                    _trip_bundle_cooldown(bundle, "rate_limit", IG_CIRCUIT_429_COOLDOWN_SEC)
-                    raise IGRateLimitError("محدودیت موقت اینستاگرام (429). لطفاً چند دقیقه بعد تلاش کنید.")
-
-                if status in (401, 403):
-                    text_body = await resp.text(errors="ignore")
-                    lower_body = text_body.lower()
-                    if "checkpoint_required" in lower_body or "challenge_required" in lower_body or "login_required" in lower_body:
-                        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
-                        raise IGAuthError("اکانت کوکی اینستاگرام نیاز به تأیید امنیتی (Checkpoint) دارد.")
-                    if "please wait a few minutes" in lower_body or "rate_limit" in lower_body:
-                        _trip_bundle_cooldown(bundle, "rate_limit", IG_CIRCUIT_429_COOLDOWN_SEC)
-                        raise IGRateLimitError("محدودیت موقت اینستاگرام. لطفاً چند دقیقه بعد تلاش کنید.")
-                    return status, None
-
-                if status == 404:
-                    return 404, None
-
-                raw_text = await resp.text(errors="ignore")
-                if not raw_text:
-                    return status, None
-
-                try:
-                    data = json.loads(raw_text)
-                except ValueError:
-                    if "login" in raw_text[:600].lower():
-                        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
-                        raise IGAuthError("کوکی اینستاگرام منقضی شده است.")
-                    return status, None
-
-                if isinstance(data, dict):
-                    msg = str(data.get("message") or "").lower()
-                    if data.get("require_login") or "login_required" in msg or "checkpoint_required" in msg:
-                        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
-                        raise IGAuthError("کوکی اینستاگرام نیاز به تمدید دارد.")
-                    if "please wait a few minutes" in msg:
-                        _trip_bundle_cooldown(bundle, "rate_limit", IG_CIRCUIT_429_COOLDOWN_SEC)
-                        raise IGRateLimitError("محدودیت موقت اینستاگرام. لطفاً چند دقیقه بعد تلاش کنید.")
-
-                return status, data if isinstance(data, dict) else None
-
-        except (IGSearchError, asyncio.CancelledError):
-            raise
-        except asyncio.TimeoutError:
-            logger.warning("[IG Search] Request timed out: %s", url)
-            return 408, None
-        except Exception as e:
-            logger.warning("[IG Search] HTTP error for %s: %s", url, e)
-            return 0, None
-
-
 # =========================================================
-# Media Item Parsers (GraphQL nodes & V1 REST media dicts)
+# Media & Profile Parsers (GraphQL + V1 + DOM Fallback)
 # =========================================================
 
 
@@ -530,14 +424,15 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
     is_video = bool(node.get("is_video"))
     typename = str(node.get("__typename") or "")
     product_type = str(node.get("product_type") or "").lower()
+    media_type = node.get("media_type")
 
-    if product_type == "clips" or (is_video and typename == "GraphVideo"):
+    if product_type == "clips" or (is_video and typename == "GraphVideo") or (media_type == 2 and product_type == "clips"):
         media_kind = "reel"
         url = f"https://www.instagram.com/reel/{shortcode}/"
-    elif typename == "GraphSidecar":
+    elif typename == "GraphSidecar" or media_type == 8:
         media_kind = "carousel"
         url = f"https://www.instagram.com/p/{shortcode}/"
-    elif is_video:
+    elif is_video or media_type == 2:
         media_kind = "video"
         url = f"https://www.instagram.com/p/{shortcode}/"
     else:
@@ -545,17 +440,34 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         url = f"https://www.instagram.com/p/{shortcode}/"
 
     caption_text = ""
-    edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
-    if edges and isinstance(edges[0], dict):
-        caption_text = (edges[0].get("node") or {}).get("text") or ""
+    cap_obj = node.get("caption")
+    if isinstance(cap_obj, dict):
+        caption_text = cap_obj.get("text") or ""
+    elif isinstance(cap_obj, str):
+        caption_text = cap_obj
+    else:
+        edges = (node.get("edge_media_to_caption") or {}).get("edges") or []
+        if edges and isinstance(edges[0], dict):
+            caption_text = (edges[0].get("node") or {}).get("text") or ""
 
     likes = (
-        (node.get("edge_liked_by") or {}).get("count")
+        node.get("like_count")
+        or (node.get("edge_liked_by") or {}).get("count")
         or (node.get("edge_media_preview_like") or {}).get("count")
         or 0
     )
-    views = node.get("video_view_count") or node.get("video_play_count") or 0
-    owner = (node.get("owner") or {}).get("username") or default_owner
+    views = (
+        node.get("play_count")
+        or node.get("view_count")
+        or node.get("video_view_count")
+        or node.get("video_play_count")
+        or 0
+    )
+    owner = (
+        (node.get("user") or {}).get("username")
+        or (node.get("owner") or {}).get("username")
+        or default_owner
+    )
 
     return {
         "id": str(shortcode),
@@ -565,55 +477,19 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         "title": _clean_caption(caption_text) or (f"ریلز @{owner}" if media_kind == "reel" else f"پست @{owner}"),
         "likes": int(likes or 0),
         "views": int(views or 0),
-        "taken_at": int(node.get("taken_at_timestamp") or 0),
+        "taken_at": int(node.get("taken_at") or node.get("taken_at_timestamp") or 0),
     }
 
 
 def _parse_v1_media(media: dict[str, Any], default_owner: str = "") -> dict[str, Any] | None:
     if not isinstance(media, dict):
         return None
-    # Sometimes wrapped inside {"media": {...}}
     if "media" in media and isinstance(media["media"], dict):
         media = media["media"]
-
-    shortcode = media.get("code") or media.get("shortcode")
-    if not shortcode:
-        return None
-
-    media_type = media.get("media_type")  # 1=photo, 2=video/reel, 8=carousel
-    product_type = str(media.get("product_type") or "").lower()
-
-    if product_type == "clips" or media_type == 2:
-        media_kind = "reel" if product_type == "clips" else "video"
-        url = f"https://www.instagram.com/reel/{shortcode}/" if media_kind == "reel" else f"https://www.instagram.com/p/{shortcode}/"
-    elif media_type == 8:
-        media_kind = "carousel"
-        url = f"https://www.instagram.com/p/{shortcode}/"
-    else:
-        media_kind = "photo"
-        url = f"https://www.instagram.com/p/{shortcode}/"
-
-    cap_obj = media.get("caption")
-    caption_text = cap_obj.get("text") if isinstance(cap_obj, dict) else (cap_obj if isinstance(cap_obj, str) else "")
-
-    owner = (media.get("user") or {}).get("username") or default_owner
-    likes = media.get("like_count") or 0
-    views = media.get("play_count") or media.get("view_count") or 0
-
-    return {
-        "id": str(shortcode),
-        "url": url,
-        "media_kind": media_kind,
-        "owner": str(owner),
-        "title": _clean_caption(caption_text) or (f"ریلز @{owner}" if media_kind == "reel" else f"پست @{owner}"),
-        "likes": int(likes or 0),
-        "views": int(views or 0),
-        "taken_at": int(media.get("taken_at") or 0),
-    }
+    return _parse_graphql_node(media, default_owner=default_owner)
 
 
 def _extract_medias_from_sections(sections: list[Any], limit: int, seen: set[str]) -> list[dict[str, Any]]:
-    """Extract normalized media dicts from Instagram layout_content sections (top_serp / tags/web_info)."""
     results: list[dict[str, Any]] = []
     if not isinstance(sections, list):
         return results
@@ -630,8 +506,6 @@ def _extract_medias_from_sections(sections: list[Any], limit: int, seen: set[str
         if not isinstance(sec, dict):
             continue
         lc = sec.get("layout_content") or {}
-
-        # Common shapes: medias, fill_items, one_by_two_item.clips.items, two_by_two_item.channel.media
         for key in ("medias", "fill_items"):
             for entry in lc.get(key) or []:
                 if len(results) >= limit:
@@ -639,8 +513,7 @@ def _extract_medias_from_sections(sections: list[Any], limit: int, seen: set[str
                 _add(_parse_v1_media(entry))
 
         one_by_two = lc.get("one_by_two_item") or {}
-        clips_items = (one_by_two.get("clips") or {}).get("items") or []
-        for entry in clips_items:
+        for entry in (one_by_two.get("clips") or {}).get("items") or []:
             if len(results) >= limit:
                 break
             _add(_parse_v1_media(entry))
@@ -653,72 +526,268 @@ def _extract_medias_from_sections(sections: list[Any], limit: int, seen: set[str
     return results
 
 
+def _walk_graphql_payload(
+    obj: Any,
+    items: list[dict[str, Any]],
+    seen: set[str],
+    profile_meta: dict[str, Any],
+    *,
+    default_owner: str = "",
+    target_username: str | None = None,
+    limit: int = 12,
+    depth: int = 0,
+) -> None:
+    """Recursively extract media objects and optional profile metadata from /api/graphql JSON."""
+    if depth > 12:
+        return
+
+    if isinstance(obj, dict):
+        # Capture target profile metadata when present
+        if target_username and isinstance(obj.get("username"), str):
+            uname = obj["username"].lower()
+            if uname == target_username and ("follower_count" in obj or "is_private" in obj or "full_name" in obj):
+                if obj.get("full_name"):
+                    profile_meta["full_name"] = str(obj["full_name"])
+                if obj.get("follower_count") is not None:
+                    profile_meta["followers"] = int(obj["follower_count"] or 0)
+                elif isinstance(obj.get("edge_followed_by"), dict):
+                    profile_meta["followers"] = int(obj["edge_followed_by"].get("count") or 0)
+                if "is_private" in obj:
+                    profile_meta["is_private"] = bool(obj["is_private"])
+                profile_meta["found_user"] = True
+
+        # Capture media object
+        if len(items) < limit and ("code" in obj or "shortcode" in obj) and (
+            "media_type" in obj
+            or "caption" in obj
+            or "like_count" in obj
+            or "edge_media_to_caption" in obj
+            or "product_type" in obj
+        ):
+            parsed = _parse_graphql_node(obj, default_owner=default_owner)
+            if parsed and parsed["id"] not in seen:
+                seen.add(parsed["id"])
+                items.append(parsed)
+            return
+
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _walk_graphql_payload(
+                    v,
+                    items,
+                    seen,
+                    profile_meta,
+                    default_owner=default_owner,
+                    target_username=target_username,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                _walk_graphql_payload(
+                    v,
+                    items,
+                    seen,
+                    profile_meta,
+                    default_owner=default_owner,
+                    target_username=target_username,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+
+
+# =========================================================
+# Shared Playwright Page Loader with GraphQL Interception
+# =========================================================
+
+
+async def _browse_instagram_and_collect(
+    url: str,
+    *,
+    limit: int = 10,
+    default_owner: str = "",
+    target_username: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Open an Instagram page in a lightweight Playwright context (shared browser),
+    block heavy assets, intercept `/api/graphql` media payloads, and fall back to DOM links.
+    """
+    bundle = _acquire_cookie_bundle()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    profile_meta: dict[str, Any] = {}
+    enough_event = asyncio.Event()
+    auth_tripped = False
+    rate_tripped = False
+
+    async with _IG_API_SEMAPHORE:
+        async with heavy_chromium_semaphore:
+            await _pace_ig_api()
+            manager = get_browser_manager()
+            context = None
+            page = None
+            try:
+                context = await manager.new_context(user_agent=_IG_USER_AGENT)
+                if bundle.pw_cookies:
+                    await context.add_cookies(bundle.pw_cookies)
+
+                page = await context.new_page()
+
+                async def _block_heavy(route):
+                    try:
+                        if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+                            await route.abort()
+                        else:
+                            await route.continue_()
+                    except Exception:
+                        pass
+
+                await page.route("**/*", _block_heavy)
+
+                async def _handle_response(resp):
+                    nonlocal rate_tripped
+                    try:
+                        rurl = resp.url
+                        if "/api/graphql" not in rurl and "/api/v1/" not in rurl:
+                            return
+                        if resp.status == 429:
+                            rate_tripped = True
+                            return
+                        if resp.status != 200:
+                            return
+                        data = await resp.json()
+                        if not isinstance(data, dict):
+                            return
+                        _walk_graphql_payload(
+                            data,
+                            items,
+                            seen,
+                            profile_meta,
+                            default_owner=default_owner,
+                            target_username=target_username,
+                            limit=limit,
+                        )
+                        if len(items) >= limit:
+                            enough_event.set()
+                    except Exception:
+                        pass
+
+                page.on("response", lambda resp: asyncio.create_task(_handle_response(resp)))
+
+                await page.goto(url, wait_until="domcontentloaded", timeout=IG_PAGE_TIMEOUT_MS)
+
+                # Wait until GraphQL yields enough items or timeout elapses
+                try:
+                    await asyncio.wait_for(enough_event.wait(), timeout=IG_GQL_WAIT_SEC)
+                except asyncio.TimeoutError:
+                    pass
+
+                final_url = (page.url or "").lower()
+                if "/accounts/login" in final_url or "/challenge" in final_url:
+                    auth_tripped = True
+                else:
+                    # DOM fallback if GraphQL gave fewer items than limit
+                    if len(items) < limit:
+                        try:
+                            dom_links = await page.eval_on_selector_all(
+                                "a[href*='/p/'], a[href*='/reel/']",
+                                "els => els.slice(0, 24).map(e => ({href: e.getAttribute('href') || '', alt: (e.querySelector('img') || {}).alt || ''}))",
+                            )
+                            for entry in dom_links or []:
+                                if len(items) >= limit:
+                                    break
+                                href = entry.get("href") or ""
+                                m = _POST_HREF_RE.search(href)
+                                if not m:
+                                    continue
+                                kind_raw, code = m.group(1).lower(), m.group(2)
+                                if code in seen:
+                                    continue
+                                seen.add(code)
+                                media_kind = "reel" if kind_raw == "reel" else "photo"
+                                full_url = f"https://www.instagram.com/{kind_raw}/{code}/"
+                                alt_text = _clean_caption(entry.get("alt"))
+                                items.append(
+                                    {
+                                        "id": code,
+                                        "url": full_url,
+                                        "media_kind": media_kind,
+                                        "owner": default_owner,
+                                        "title": alt_text or (f"ریلز {code}" if media_kind == "reel" else f"پست {code}"),
+                                        "likes": 0,
+                                        "views": 0,
+                                        "taken_at": 0,
+                                    }
+                                )
+                        except Exception:
+                            pass
+
+                    # Check page text for private / not-found hints when items is empty
+                    if not items and target_username:
+                        try:
+                            body_text = (await page.inner_text("body"))[:1500].lower()
+                            if "this account is private" in body_text or "این حساب خصوصی است" in body_text:
+                                profile_meta["is_private"] = True
+                            elif (
+                                "sorry, this page isn't available" in body_text
+                                or "page isn't available" in body_text
+                                or "profile isn't available" in body_text
+                            ):
+                                profile_meta["not_found"] = True
+                        except Exception:
+                            pass
+            finally:
+                if page is not None:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+
+    if auth_tripped:
+        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
+        raise IGAuthError("کوکی اینستاگرام منقضی شده یا نیاز به تأیید (Login/Challenge) دارد.")
+
+    if rate_tripped and not items:
+        _trip_bundle_cooldown(bundle, "rate_limit", IG_CIRCUIT_429_COOLDOWN_SEC)
+        raise IGRateLimitError("محدودیت موقت اینستاگرام (429). لطفاً چند دقیقه بعد تلاش کنید.")
+
+    return items[:limit], profile_meta
+
+
 # =========================================================
 # Feature 1: Username Search (Latest Posts & Reels)
 # =========================================================
 
 
 async def _fetch_profile_posts_uncached(username: str, limit: int) -> dict[str, Any]:
-    """Fetch profile metadata + latest posts/reels via web_profile_info (single request)."""
-    url = "https://www.instagram.com/api/v1/users/web_profile_info/"
-    status, data = await _ig_api_get_json(
+    url = f"https://www.instagram.com/{username}/"
+    items, meta = await _browse_instagram_and_collect(
         url,
-        params={"username": username},
-        referer=f"https://www.instagram.com/{username}/",
+        limit=limit,
+        default_owner=username,
+        target_username=username,
     )
 
-    if status == 404:
+    if meta.get("not_found") and not items:
         raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
 
-    user_obj = (data or {}).get("data", {}).get("user") if isinstance(data, dict) else None
-    if not user_obj:
-        if status == 200:
-            raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
-        raise IGSearchError("دریافت اطلاعات پیج از اینستاگرام ناموفق بود.")
+    if meta.get("is_private") and not items:
+        raise IGPrivateProfileError(f"پیج @{username} خصوصی (Private) است و پست‌های آن قابل مشاهده نیست.")
 
-    is_private = bool(user_obj.get("is_private"))
-    full_name = str(user_obj.get("full_name") or username)
-    followers = int(((user_obj.get("edge_followed_by") or {}).get("count")) or 0)
-    resolved_username = str(user_obj.get("username") or username)
-
-    seen: set[str] = set()
-    items: list[dict[str, Any]] = []
-
-    # Timeline posts + reels
-    timeline_edges = ((user_obj.get("edge_owner_to_timeline_media") or {}).get("edges")) or []
-    for edge in timeline_edges:
-        if len(items) >= limit:
-            break
-        node = edge.get("node") if isinstance(edge, dict) else None
-        if not node:
-            continue
-        parsed = _parse_graphql_node(node, default_owner=resolved_username)
-        if parsed and parsed["id"] not in seen:
-            seen.add(parsed["id"])
-            items.append(parsed)
-
-    # Also check felix/video timeline if fewer than limit
-    if len(items) < limit:
-        video_edges = ((user_obj.get("edge_felix_video_timeline") or {}).get("edges")) or []
-        for edge in video_edges:
-            if len(items) >= limit:
-                break
-            node = edge.get("node") if isinstance(edge, dict) else None
-            if not node:
-                continue
-            parsed = _parse_graphql_node(node, default_owner=resolved_username)
-            if parsed and parsed["id"] not in seen:
-                seen.add(parsed["id"])
-                items.append(parsed)
-
-    if is_private and not items:
-        raise IGPrivateProfileError(f"پیج @{resolved_username} خصوصی (Private) است و پست‌های آن قابل مشاهده نیست.")
+    if not items and not meta.get("found_user"):
+        raise IGNotFoundError(f"پیج @{username} پیدا نشد یا پستی برای نمایش وجود ندارد.")
 
     return {
-        "username": resolved_username,
-        "full_name": full_name,
-        "followers": followers,
-        "is_private": is_private,
+        "username": username,
+        "full_name": meta.get("full_name") or username,
+        "followers": int(meta.get("followers") or 0),
+        "is_private": bool(meta.get("is_private", False)),
         "items": items[:limit],
     }
 
@@ -733,8 +802,8 @@ async def get_instagram_user_posts(username_raw: str, limit: int = 10) -> dict[s
         raise IGNotFoundError("نام کاربری وارد شده نامعتبر است.")
 
     limit = max(1, min(int(limit), 12))
-    cache_key = f"ig:profile:v1:{username}:{limit}"
-    neg_key = f"ig:profile:neg:v1:{username}"
+    cache_key = f"ig:profile:v2:{username}:{limit}"
+    neg_key = f"ig:profile:neg:v2:{username}"
 
     cached = await cache_get(cache_key)
     if isinstance(cached, dict) and "items" in cached:
@@ -748,7 +817,6 @@ async def get_instagram_user_posts(username_raw: str, limit: int = 10) -> dict[s
         if reason == "not_found":
             raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
 
-    # Singleflight coalescing
     existing_task = _inflight_profiles.get(cache_key)
     if existing_task is not None and not existing_task.done():
         return await asyncio.shield(existing_task)
@@ -779,129 +847,28 @@ async def get_instagram_user_posts(username_raw: str, limit: int = 10) -> dict[s
 # =========================================================
 
 
-async def _search_via_top_serp(query: str, limit: int, seen: set[str]) -> list[dict[str, Any]]:
-    """Primary global search: Instagram's own web SERP for keyword Reels & Posts."""
-    url = "https://www.instagram.com/api/v1/fbsearch/web/top_serp/"
-    params = {
-        "enable_metadata": "true",
-        "query": query,
-    }
-    status, data = await _ig_api_get_json(
-        url,
-        params=params,
-        referer=f"https://www.instagram.com/explore/search/keyword/?q={urllib.parse.quote(query)}",
-    )
-    if status != 200 or not isinstance(data, dict):
-        return []
-
-    media_grid = data.get("media_grid") or {}
-    sections = media_grid.get("sections") or []
-    return _extract_medias_from_sections(sections, limit, seen)
-
-
-async def _search_via_hashtag(tag: str, limit: int, seen: set[str]) -> list[dict[str, Any]]:
-    """Secondary global search: Instagram hashtag web_info (top + recent reels/posts)."""
-    if not tag:
-        return []
-    url = "https://www.instagram.com/api/v1/tags/web_info/"
-    status, data = await _ig_api_get_json(
-        url,
-        params={"tag_name": tag},
-        referer=f"https://www.instagram.com/explore/tags/{urllib.parse.quote(tag)}/",
-    )
-    if status != 200 or not isinstance(data, dict):
-        return []
-
-    tag_data = data.get("data") or data
-    results: list[dict[str, Any]] = []
-
-    for bucket in ("top", "recent"):
-        if len(results) >= limit:
-            break
-        sections = (tag_data.get(bucket) or {}).get("sections") or []
-        chunk = _extract_medias_from_sections(sections, limit - len(results), seen)
-        results.extend(chunk)
-
-    return results
-
-
-async def _search_via_topsearch_accounts(query: str, limit: int, seen: set[str]) -> list[dict[str, Any]]:
-    """
-    Tertiary fallback: Instagram blended topsearch -> pick top matching hashtag or public account
-    and pull their latest reels/posts. Keeps upstream calls tightly capped (max 2 extra calls).
-    """
-    url = "https://www.instagram.com/api/v1/web/search/topsearch/"
-    params = {
-        "context": "blended",
-        "query": query,
-        "include_reel": "true",
-    }
-    status, data = await _ig_api_get_json(url, params=params)
-    if status != 200 or not isinstance(data, dict):
-        return []
-
-    results: list[dict[str, Any]] = []
-
-    # 1) Try top matched hashtag if available
-    hashtags = data.get("hashtags") or []
-    for h_entry in hashtags[:1]:
-        if len(results) >= limit:
-            break
-        tag_name = ((h_entry.get("hashtag") or {}).get("name") or "").strip()
-        if tag_name:
-            tag_items = await _search_via_hashtag(tag_name, limit - len(results), seen)
-            results.extend(tag_items)
-
-    # 2) If still short, pull latest posts from top 1-2 matching public users
-    if len(results) < limit:
-        users = data.get("users") or []
-        checked_users = 0
-        for u_entry in users:
-            if len(results) >= limit or checked_users >= 2:
-                break
-            u = u_entry.get("user") or {}
-            uname = (u.get("username") or "").strip()
-            if not uname or u.get("is_private"):
-                continue
-            checked_users += 1
-            try:
-                profile = await get_instagram_user_posts(uname, limit=min(6, limit - len(results)))
-                for item in profile.get("items") or []:
-                    if item["id"] not in seen and len(results) < limit:
-                        seen.add(item["id"])
-                        results.append(item)
-            except IGSearchError:
-                continue
-
-    return results
-
-
 async def _search_global_uncached(query: str, limit: int) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    results: list[dict[str, Any]] = []
+    encoded_q = urllib.parse.quote(query)
+    url = f"https://www.instagram.com/explore/search/keyword/?q={encoded_q}"
+    items, _ = await _browse_instagram_and_collect(url, limit=limit)
 
-    # 1. Direct Instagram global keyword SERP (Reels + Posts in 1 request)
-    serp_items = await _search_via_top_serp(query, limit, seen)
-    results.extend(serp_items)
-
-    # 2. If insufficient, try hashtag web_info directly
-    if len(results) < limit:
+    # Fallback to hashtag page if keyword search returned empty
+    if not items:
         slug = _slugify_hashtag(query)
         if slug:
-            tag_items = await _search_via_hashtag(slug, limit - len(results), seen)
-            results.extend(tag_items)
+            tag_url = f"https://www.instagram.com/explore/tags/{urllib.parse.quote(slug)}/"
+            items, _ = await _browse_instagram_and_collect(tag_url, limit=limit)
 
-    # 3. If still very few results, fallback to topsearch (matched hashtags / top public pages)
-    if len(results) < max(3, limit // 2):
-        fallback_items = await _search_via_topsearch_accounts(query, limit - len(results), seen)
-        results.extend(fallback_items)
-
-    # Prioritize reels/videos slightly when engagement is comparable, while keeping order natural
-    results.sort(
-        key=lambda x: (1 if x.get("media_kind") in ("reel", "video") else 0, x.get("views", 0), x.get("likes", 0)),
+    # Prioritize reels/videos when engagement is comparable
+    items.sort(
+        key=lambda x: (
+            1 if x.get("media_kind") in ("reel", "video") else 0,
+            x.get("views", 0),
+            x.get("likes", 0),
+        ),
         reverse=True,
     )
-    return results[:limit]
+    return items[:limit]
 
 
 async def search_instagram_global(query_raw: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -915,7 +882,7 @@ async def search_instagram_global(query_raw: str, limit: int = 10) -> list[dict[
 
     limit = max(1, min(int(limit), 10))
     norm_key = query.lower()
-    cache_key = f"ig:search:v1:{norm_key}:{limit}"
+    cache_key = f"ig:search:v2:{norm_key}:{limit}"
 
     cached = await cache_get(cache_key)
     if isinstance(cached, list):
@@ -927,7 +894,6 @@ async def search_instagram_global(query_raw: str, limit: int = 10) -> list[dict[
 
     async def _run() -> list[dict[str, Any]]:
         items = await _search_global_uncached(query, limit)
-        # Cache non-empty results for full TTL; cache empty results briefly to avoid repeated hammering
         ttl = IG_SEARCH_CACHE_TTL if items else IG_NEGATIVE_CACHE_TTL
         await cache_set(cache_key, items, ttl_sec=ttl)
         return items
