@@ -63,6 +63,9 @@ async def start_insta_download(
     chat_id: str,
     *,
     keep_state: bool = True,
+    media_kind: str | None = None,
+    direct_image_url: str | None = None,
+    direct_video_url: str | None = None,
 ) -> None:
     clean_link = link.strip()
     if keep_state:
@@ -79,14 +82,25 @@ async def start_insta_download(
                 return
             track_task(
                 background_download_insta_link(
-                    context, chat_id, clean_link, destination="telegram"
+                    context,
+                    chat_id,
+                    clean_link,
+                    destination="telegram",
+                    media_kind=media_kind,
+                    direct_image_url=direct_image_url,
+                    direct_video_url=direct_video_url,
                 ),
                 name=f"insta_tel_{chat_id}",
             )
         return
 
     token = uuid.uuid4().hex[:12]
-    _ig_link_cache[token] = clean_link
+    _ig_link_cache[token] = {
+        "url": clean_link,
+        "media_kind": media_kind,
+        "image_url": direct_image_url,
+        "video_url": direct_video_url,
+    }
 
     keyboard = [
         [
@@ -155,6 +169,8 @@ def _build_ig_results_message_and_keyboard(
                 "url": item["url"],
                 "title": title,
                 "media_kind": item.get("media_kind", "post"),
+                "image_url": item.get("image_url") or "",
+                "video_url": item.get("video_url") or "",
             }
         )
 
@@ -358,6 +374,9 @@ async def handle_insta_state(
                 selected["url"],
                 chat_id,
                 keep_state=False,
+                media_kind=selected.get("media_kind"),
+                direct_image_url=selected.get("image_url") or None,
+                direct_video_url=selected.get("video_url") or None,
             )
             return
 
@@ -368,7 +387,14 @@ async def handle_insta_state(
 
 
 async def background_download_insta_link(
-    context, chat_id, link: str, destination: str = "telegram"
+    context,
+    chat_id,
+    link: str,
+    destination: str = "telegram",
+    *,
+    media_kind: str | None = None,
+    direct_image_url: str | None = None,
+    direct_video_url: str | None = None,
 ):
     processing_msg = await context.bot.send_message(
         chat_id=chat_id,
@@ -378,7 +404,13 @@ async def background_download_insta_link(
     file_path = None
     try:
         async with INSTA_SEMAPHORE:
-            file_path = await async_download_instagram(link, timeout_sec=60.0)
+            file_path = await async_download_instagram(
+                link,
+                timeout_sec=60.0,
+                media_kind=media_kind,
+                direct_image_url=direct_image_url,
+                direct_video_url=direct_video_url,
+            )
 
         if file_path and await asyncio.to_thread(os.path.exists, file_path):
             if destination == "server":
@@ -500,9 +532,15 @@ async def background_download_insta_link(
                     async with bounded_large_upload():
                         media_input = await load_input_file(file_path)
                         try:
-                            await context.bot.send_document(
-                                chat_id=chat_id, document=media_input
-                            )
+                            ext = os.path.splitext(file_path)[1].lower()
+                            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                                await context.bot.send_photo(
+                                    chat_id=chat_id, photo=media_input
+                                )
+                            else:
+                                await context.bot.send_document(
+                                    chat_id=chat_id, document=media_input
+                                )
                         finally:
                             del media_input
                 await log_upload_success("instagram", chat_id)
@@ -549,19 +587,30 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception:
             pass
 
-        def _resolve_ig_link(raw_payload: str) -> str | None:
+        def _resolve_ig_entry(raw_payload: str) -> dict | None:
             if raw_payload.startswith(("http://", "https://")):
-                return raw_payload
-            return _ig_link_cache.get(raw_payload)
+                return {"url": raw_payload}
+            cached = _ig_link_cache.get(raw_payload)
+            if isinstance(cached, dict) and cached.get("url"):
+                return cached
+            if isinstance(cached, str) and cached:
+                return {"url": cached}
+            return None
 
         if data.startswith("ig_dl_tel_"):
-            link = _resolve_ig_link(data.split("ig_dl_tel_", 1)[1])
-            if not link:
+            entry = _resolve_ig_entry(data.split("ig_dl_tel_", 1)[1])
+            if not entry:
                 await query.message.reply_text("❌ نشست منقضی شده است. لطفاً لینک را دوباره بفرستید.")
                 return
             track_task(
                 background_download_insta_link(
-                    context, chat_id, link, destination="telegram"
+                    context,
+                    chat_id,
+                    entry["url"],
+                    destination="telegram",
+                    media_kind=entry.get("media_kind"),
+                    direct_image_url=entry.get("image_url"),
+                    direct_video_url=entry.get("video_url"),
                 ),
                 name=f"insta_tel_{chat_id}",
             )
@@ -570,11 +619,19 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
             if not is_s3_enabled():
                 await query.message.reply_text("❌ آپلود در فضای ابری در حال حاضر غیرفعال است.")
                 return
-            link = _resolve_ig_link(data.split("ig_dl_cloud_", 1)[1])
-            if not link:
+            entry = _resolve_ig_entry(data.split("ig_dl_cloud_", 1)[1])
+            if not entry:
                 await query.message.reply_text("❌ نشست منقضی شده است. لطفاً لینک را دوباره بفرستید.")
                 return
             track_task(
-                background_download_insta_link(context, chat_id, link, destination="server"),
+                background_download_insta_link(
+                    context,
+                    chat_id,
+                    entry["url"],
+                    destination="server",
+                    media_kind=entry.get("media_kind"),
+                    direct_image_url=entry.get("image_url"),
+                    direct_video_url=entry.get("video_url"),
+                ),
                 name=f"insta_cloud_{chat_id}",
             )

@@ -469,6 +469,27 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         or default_owner
     )
 
+    # Extract direct CDN URLs (for instant photo downloads & video fallback)
+    image_url = ""
+    candidates = (node.get("image_versions2") or {}).get("candidates") or []
+    if candidates and isinstance(candidates[0], dict):
+        image_url = str(candidates[0].get("url") or "")
+    if not image_url:
+        image_url = str(node.get("display_url") or "")
+    if not image_url:
+        carousel = node.get("carousel_media") or []
+        if carousel and isinstance(carousel[0], dict):
+            c_cands = (carousel[0].get("image_versions2") or {}).get("candidates") or []
+            if c_cands and isinstance(c_cands[0], dict):
+                image_url = str(c_cands[0].get("url") or "")
+
+    video_url = ""
+    v_versions = node.get("video_versions") or []
+    if v_versions and isinstance(v_versions[0], dict):
+        video_url = str(v_versions[0].get("url") or "")
+    if not video_url:
+        video_url = str(node.get("video_url") or "")
+
     return {
         "id": str(shortcode),
         "url": url,
@@ -478,6 +499,8 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         "likes": int(likes or 0),
         "views": int(views or 0),
         "taken_at": int(node.get("taken_at") or node.get("taken_at_timestamp") or 0),
+        "image_url": image_url,
+        "video_url": video_url,
     }
 
 
@@ -802,7 +825,7 @@ async def get_instagram_user_posts(username_raw: str, limit: int = 10) -> dict[s
         raise IGNotFoundError("نام کاربری وارد شده نامعتبر است.")
 
     limit = max(1, min(int(limit), 12))
-    cache_key = f"ig:profile:v2:{username}:{limit}"
+    cache_key = f"ig:profile:v3:{username}:{limit}"
     neg_key = f"ig:profile:neg:v2:{username}"
 
     cached = await cache_get(cache_key)
@@ -882,7 +905,7 @@ async def search_instagram_global(query_raw: str, limit: int = 10) -> list[dict[
 
     limit = max(1, min(int(limit), 10))
     norm_key = query.lower()
-    cache_key = f"ig:search:v2:{norm_key}:{limit}"
+    cache_key = f"ig:search:v3:{norm_key}:{limit}"
 
     cached = await cache_get(cache_key)
     if isinstance(cached, list):

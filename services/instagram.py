@@ -2,13 +2,19 @@
 
 import asyncio
 import glob
+import html as _html
 import logging
 import os
+import re
 import shutil
 import sys
 import time
 import uuid
+import aiohttp
 from dotenv import load_dotenv
+
+from core.task_utils import stream_aiohttp_to_file
+from services.http_client import get_http_session
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -64,9 +70,107 @@ def _find_ig_file(req_id: str) -> str | None:
     return files[0]
 
 
-async def async_download_instagram(url: str, timeout_sec: float = 60.0) -> str | None:
-    """Download Instagram media via async subprocess so timeouts terminate cleanly without leaking threads/files."""
+_OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+
+
+async def _download_direct_cdn_media(
+    media_url: str,
+    req_id: str,
+    *,
+    default_ext: str = "jpg",
+    timeout_sec: float = 45.0,
+) -> str | None:
+    if not media_url or not media_url.startswith(("http://", "https://")):
+        return None
+    session = await get_http_session()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.instagram.com/",
+    }
+    proxy = os.getenv("IG_PROXY") or os.getenv("HTTPS_PROXY") or os.getenv("HTTP_PROXY")
+    kwargs = {"headers": headers, "timeout": aiohttp.ClientTimeout(total=timeout_sec)}
+    if proxy and proxy.startswith(("http://", "https://")):
+        kwargs["proxy"] = proxy
+
+    try:
+        async with session.get(media_url, **kwargs) as resp:
+            if resp.status != 200:
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "mp4" in ctype or "video" in ctype:
+                ext = "mp4"
+            elif "png" in ctype:
+                ext = "png"
+            elif "webp" in ctype:
+                ext = "webp"
+            else:
+                ext = default_ext
+            out_path = os.path.join(DOWNLOAD_DIR, f"{req_id}_direct.{ext}")
+            written = await stream_aiohttp_to_file(
+                resp, out_path, max_bytes=200 * 1024 * 1024
+            )
+            if written and written > 1024:
+                return out_path
+            await asyncio.to_thread(_cleanup_ig_prefix, req_id)
+            return None
+    except Exception as e:
+        logger.warning("Instagram direct CDN download failed: %s", e)
+        await asyncio.to_thread(_cleanup_ig_prefix, req_id)
+        return None
+
+
+async def _fetch_og_image_url(post_url: str) -> str | None:
+    """Fallback for direct photo links when yt-dlp reports 'No video formats found'."""
+    try:
+        session = await get_http_session()
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        async with session.get(
+            post_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
+        ) as resp:
+            if resp.status != 200:
+                return None
+            body = await resp.text(errors="ignore")
+            m = _OG_IMAGE_RE.search(body[:30000])
+            if m:
+                return _html.unescape(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+async def async_download_instagram(
+    url: str,
+    timeout_sec: float = 60.0,
+    *,
+    media_kind: str | None = None,
+    direct_image_url: str | None = None,
+    direct_video_url: str | None = None,
+) -> str | None:
+    """Download Instagram media (video/reel via yt-dlp + direct CDN fallback for photos/carousels)."""
     req_id = uuid.uuid4().hex
+
+    # Fast path for photo posts from search results (yt-dlp doesn't download IG photos)
+    if media_kind == "photo" and direct_image_url:
+        photo_path = await _download_direct_cdn_media(
+            direct_image_url, req_id, default_ext="jpg", timeout_sec=min(timeout_sec, 45.0)
+        )
+        if photo_path:
+            return photo_path
+
     outtmpl = os.path.join(DOWNLOAD_DIR, f"{req_id}_%(id)s.%(ext)s")
 
     cmd = _get_ytdlp_cmd() + [
@@ -76,9 +180,9 @@ async def async_download_instagram(url: str, timeout_sec: float = 60.0) -> str |
         "--max-filesize",
         IG_MAX_FILESIZE,
         "--sleep-interval",
-        "5",
+        "2",
         "--max-sleep-interval",
-        "15",
+        "5",
         "-o",
         outtmpl,
     ]
@@ -101,6 +205,24 @@ async def async_download_instagram(url: str, timeout_sec: float = 60.0) -> str |
                 err = stderr_b.decode("utf-8", errors="replace").strip() if stderr_b else ""
                 logger.warning("Instagram yt-dlp failed (%s): %s", proc.returncode, err[:250])
                 await asyncio.to_thread(_cleanup_ig_prefix, req_id)
+
+                # Fallback 1: direct video URL if available
+                if direct_video_url:
+                    vid_path = await _download_direct_cdn_media(
+                        direct_video_url, req_id, default_ext="mp4", timeout_sec=min(timeout_sec, 45.0)
+                    )
+                    if vid_path:
+                        return vid_path
+
+                # Fallback 2: photo / carousel image fallback when no video formats exist
+                if "no video formats found" in err.lower() or direct_image_url:
+                    img_url = direct_image_url or await _fetch_og_image_url(url)
+                    if img_url:
+                        img_path = await _download_direct_cdn_media(
+                            img_url, req_id, default_ext="jpg", timeout_sec=min(timeout_sec, 45.0)
+                        )
+                        if img_path:
+                            return img_path
                 return None
             found = await asyncio.to_thread(_find_ig_file, req_id)
             if not found:
