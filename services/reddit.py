@@ -110,7 +110,7 @@ _SUBREDDIT_URL_RE = re.compile(
 _POST_URL_RE = re.compile(
     r"(?:https?://)?(?:(?:www|old|new|m|np|sh)\.)?reddit\.com/"
     r"(?:(?:r/([A-Za-z0-9_]{2,24})|u(?:ser)?/([A-Za-z0-9_-]{2,32}))/)?"
-    r"comments/([A-Za-z0-9]{4,12})(?:[/?#]|$)",
+    r"comments/([A-Za-z0-9]{4,12})(?:/([^/?#\s]+))?/?",
     re.IGNORECASE,
 )
 _SHARE_URL_RE = re.compile(
@@ -284,11 +284,15 @@ def extract_reddit_post_ref(raw: str) -> dict[str, str] | None:
     m_post = _POST_URL_RE.search(text)
     if m_post:
         sub = m_post.group(1) or ""
-        pid = m_post.group(3)
-        url = m_post.group(0)
-        if not url.lower().startswith(("http://", "https://")):
-            url = f"https://{url}"
-        return {"kind": "post", "post_id": pid.lower(), "subreddit": sub, "url": url}
+        pid = m_post.group(3).lower()
+        slug = (m_post.group(4) or "").strip("/")
+        # Note: /r/{sub}/comments/{id}/ without a slug serves an empty Shreddit shell (no <shreddit-post>),
+        # whereas /r/{sub}/comments/{id}/{slug}/ OR bare /comments/{id}/ serves full SSR HTML.
+        if sub and slug and slug.lower() != "comment":
+            canonical = f"https://www.reddit.com/r/{sub}/comments/{pid}/{slug}/"
+        else:
+            canonical = f"https://www.reddit.com/comments/{pid}/"
+        return {"kind": "post", "post_id": pid, "subreddit": sub, "slug": slug, "url": canonical}
 
     m_short = _SHORT_REDDIT_RE.search(text)
     if m_short:
@@ -1514,7 +1518,7 @@ async def get_reddit_post_detail(url_or_id: str) -> dict[str, Any]:
         )
 
     cache_id = ref["post_id"] or re.sub(r"[^A-Za-z0-9]", "", ref["url"])[-24:]
-    cache_key = f"rd:post:v1:{cache_id}"
+    cache_key = f"rd:post:v2:{cache_id}"
 
     cached = await cache_get(cache_key)
     if isinstance(cached, dict):
@@ -1528,12 +1532,6 @@ async def get_reddit_post_detail(url_or_id: str) -> dict[str, Any]:
 
     async def _fetch() -> dict[str, Any]:
         target_url = ref["url"]
-        if ref["kind"] == "post" and ref["post_id"]:
-            if ref["subreddit"]:
-                target_url = f"https://www.reddit.com/r/{ref['subreddit']}/comments/{ref['post_id']}/"
-            else:
-                target_url = f"https://www.reddit.com/comments/{ref['post_id']}/"
-
         try:
             html_text, final_url = await _web_get_html(target_url)
         except RedditNotFoundError:
@@ -1542,6 +1540,18 @@ async def get_reddit_post_detail(url_or_id: str) -> dict[str, Any]:
 
         soup = BeautifulSoup(html_text, "lxml")
         sp = soup.find("shreddit-post")
+
+        # Defensive fallback: if a slugged/custom URL returned an empty shell, retry canonical /comments/{id}/
+        if sp is None and ref.get("post_id"):
+            fallback_url = f"https://www.reddit.com/comments/{ref['post_id']}/"
+            if fallback_url != target_url:
+                try:
+                    html_text, final_url = await _web_get_html(fallback_url)
+                    soup = BeautifulSoup(html_text, "lxml")
+                    sp = soup.find("shreddit-post")
+                except RedditNotFoundError:
+                    pass
+
         if sp is None:
             low = html_text[:6000].lower()
             if "nsfw" in low or "over18" in final_url.lower():
@@ -1563,8 +1573,8 @@ async def get_reddit_post_detail(url_or_id: str) -> dict[str, Any]:
 
         await cache_set(cache_key, parsed, ttl_sec=REDDIT_POST_CACHE_TTL)
         # Also populate by canonical post_id when resolved from a /s/ share link
-        if parsed.get("id") and f"rd:post:v1:{parsed['id']}" != cache_key:
-            await cache_set(f"rd:post:v1:{parsed['id']}", parsed, ttl_sec=REDDIT_POST_CACHE_TTL)
+        if parsed.get("id") and f"rd:post:v2:{parsed['id']}" != cache_key:
+            await cache_set(f"rd:post:v2:{parsed['id']}", parsed, ttl_sec=REDDIT_POST_CACHE_TTL)
         return parsed
 
     return await _singleflight(_inflight_posts, cache_key, _fetch)
