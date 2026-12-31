@@ -30,7 +30,7 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_DL_INSTA),
             KeyboardButton(BTN_PINTEREST),
         ],
-        [KeyboardButton(BTN_TWITTER)],
+        [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT)],
         [KeyboardButton(BTN_TRANSLATE), KeyboardButton(BTN_WEATHER)],
         [KeyboardButton(BTN_AI), KeyboardButton(BTN_IMAGE_PROCESSING)],
         [KeyboardButton(BTN_TELEGRAM), KeyboardButton(BTN_MUSIC)],
@@ -318,6 +318,16 @@ def get_twitter_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_X_USER_TWEETS)],
         [KeyboardButton(BTN_X_SEARCH), KeyboardButton(BTN_X_THREAD)],
+        [KeyboardButton(BTN_BACK)],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+@lru_cache(maxsize=1)
+def get_reddit_menu_keyboard():
+    keyboard = [
+        [KeyboardButton(BTN_RD_POST_LINK)],
+        [KeyboardButton(BTN_RD_SUBREDDIT), KeyboardButton(BTN_RD_SEARCH)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

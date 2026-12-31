@@ -129,3 +129,9 @@ BTN_X_USER_TWEETS = "👤 آخرین توییت‌های یک کاربر"
 BTN_X_SEARCH = "🔍 جستجو در X"
 BTN_X_THREAD = "🧵 خواندن رشته توییت"
 
+# منوی ردیت / Reddit
+BTN_REDDIT = "🟠 ردیت"
+BTN_RD_POST_LINK = "🔗 دانلود و خواندن پست (با لینک)"
+BTN_RD_SUBREDDIT = "🔥 پست‌های داغ ساب‌ردیت"
+BTN_RD_SEARCH = "🔍 جستجو در ردیت"
+

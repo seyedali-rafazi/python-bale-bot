@@ -87,6 +87,10 @@ from .menus import (
     btn_x_user_tweets_req,
     btn_x_search_req,
     btn_x_thread_req,
+    btn_reddit_req,
+    btn_rd_post_link_req,
+    btn_rd_subreddit_req,
+    btn_rd_search_req,
 )
 from .states import (
     process_state_input,
@@ -135,6 +139,7 @@ from handlers.states.state_kaggle import kaggle_callback_handler
 from handlers.states.state_book import book_callback_handler
 from handlers.states.state_software import software_callback_handler
 from handlers.states.state_twitter import handle_twitter_callback
+from handlers.states.state_reddit import handle_reddit_callback
 
 from .menus.cloud import (
     btn_buy_cloud_menu,
@@ -247,6 +252,10 @@ def register_all_handlers(application):
         BTN_X_USER_TWEETS: btn_x_user_tweets_req,
         BTN_X_SEARCH: btn_x_search_req,
         BTN_X_THREAD: btn_x_thread_req,
+        BTN_REDDIT: btn_reddit_req,
+        BTN_RD_POST_LINK: btn_rd_post_link_req,
+        BTN_RD_SUBREDDIT: btn_rd_subreddit_req,
+        BTN_RD_SEARCH: btn_rd_search_req,
         BTN_SUPPORT: btn_support_req,
         BTN_PROFILE: btn_profile_req,
         BTN_CLOUD_STORAGE: btn_cloud_storage_menu,
@@ -373,6 +382,12 @@ def register_all_handlers(application):
         CallbackQueryHandler(
             handle_twitter_callback,
             pattern=r"^x_(media|tr|txt|thrd|srch)_",
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_reddit_callback,
+            pattern=r"^rd_(media|cmts|tr|trc|txt|sub|srch)_",
         )
     )
 

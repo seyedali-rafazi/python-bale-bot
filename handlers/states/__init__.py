@@ -30,6 +30,7 @@ from .state_kaggle import handle_kaggle_state
 from .state_book import handle_book_state
 from .state_software import handle_software_state, software_callback_handler
 from .state_twitter import handle_twitter_state
+from .state_reddit import handle_reddit_state
 from .smart_link import try_handle_smart_link, smart_web_callback
 
 _MENU_HINT_COOLDOWN_SEC = 3.0
@@ -163,6 +164,7 @@ _PREFIX_TEXT_HANDLERS = (
     ("waiting_book", handle_book_state),
     ("waiting_software_", handle_software_state),
     ("waiting_x", handle_twitter_state),
+    ("waiting_rd", handle_reddit_state),
 )
 
 

@@ -43,6 +43,7 @@ SECTION_LABELS = {
     "book":             "📖 کتاب",
     "software":         "📦 نرم‌افزار",
     "twitter":          "𝕏 توییتر / X",
+    "reddit":           "🟠 ردیت",
 }
 
 ALL_SECTIONS = list(SECTION_LABELS.keys())

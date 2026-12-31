@@ -33,6 +33,8 @@ env/
 downloads/
 ig_downloads/
 x_downloads/
+reddit_downloads/
 kaggle_temp/
 x.com_cookies*
+*reddit*cookies*
 *.tmp

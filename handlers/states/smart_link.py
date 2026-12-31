@@ -25,6 +25,7 @@ from .state_programming import handle_programming_state
 from .state_telegram import handle_telegram_state
 from .state_tiktok import start_tiktok_link_download
 from .state_twitter import run_twitter_thread_reader, run_twitter_user_tweets
+from .state_reddit import run_reddit_post_link, run_reddit_subreddit
 from .state_web_search import _download_and_send_webpage
 from .youtube.callbacks import create_yt_link_session
 from .youtube.helpers import check_user_limit
@@ -32,9 +33,10 @@ from .youtube.state_handler import handle_youtube_state
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 _BARE_KNOWN_URL_RE = re.compile(
-    r"(?:^|\s)((?:(?:www|m|vm|vt|music|mobile)\.)?"
+    r"(?:^|\s)((?:(?:www|m|vm|vt|music|mobile|old|new|np|sh)\.)?"
     r"(?:youtube\.com|youtu\.be|instagram\.com|instagr\.am|tiktok\.com|"
     r"x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|"
+    r"reddit\.com|redd\.it|"
     r"t\.me|telegram\.me|telegram\.dog|github\.com|kaggle\.com|"
     r"chromewebstore\.google\.com|chrome\.google\.com/webstore|"
     r"marketplace\.visualstudio\.com|addons\.mozilla\.org)"
@@ -226,6 +228,27 @@ def detect_link(text: str) -> DetectedLink | None:
         if uname and len(path_parts) == 1:
             return DetectedLink("twitter_profile", url, uname)
 
+    # 3.6 Reddit (post / share link / redd.it / subreddit)
+    if host in (
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "new.reddit.com",
+        "m.reddit.com",
+        "np.reddit.com",
+        "sh.reddit.com",
+        "redd.it",
+        "www.redd.it",
+    ) and path_parts:
+        from services.reddit import extract_reddit_post_ref, extract_subreddit_name
+
+        ref = extract_reddit_post_ref(url)
+        if ref:
+            return DetectedLink("reddit_post", url, url)
+        sub = extract_subreddit_name(url)
+        if sub:
+            return DetectedLink("reddit_subreddit", url, sub)
+
     # 4. Telegram (single post or public channel)
     if host in ("t.me", "telegram.me", "telegram.dog") and path_parts:
         if telegram_telethon.parse_message_link(url):
@@ -407,6 +430,16 @@ async def try_handle_smart_link(
 
     if kind == "twitter_profile":
         await run_twitter_user_tweets(update, context, detected.target, chat_id)
+        return True
+
+    if kind == "reddit_post":
+        await run_reddit_post_link(
+            update, context, detected.url, chat_id, auto_download_media=True
+        )
+        return True
+
+    if kind == "reddit_subreddit":
+        await run_reddit_subreddit(update, context, detected.target, chat_id, sort="hot")
         return True
 
     if kind == "telegram_post":
