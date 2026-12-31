@@ -24,6 +24,7 @@ from .state_kaggle import _parse_kaggle_ref, start_kaggle_dataset_download
 from .state_programming import handle_programming_state
 from .state_telegram import handle_telegram_state
 from .state_tiktok import start_tiktok_link_download
+from .state_twitter import run_twitter_thread_reader, run_twitter_user_tweets
 from .state_web_search import _download_and_send_webpage
 from .youtube.callbacks import create_yt_link_session
 from .youtube.helpers import check_user_limit
@@ -31,8 +32,9 @@ from .youtube.state_handler import handle_youtube_state
 
 _URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 _BARE_KNOWN_URL_RE = re.compile(
-    r"(?:^|\s)((?:(?:www|m|vm|vt|music)\.)?"
+    r"(?:^|\s)((?:(?:www|m|vm|vt|music|mobile)\.)?"
     r"(?:youtube\.com|youtu\.be|instagram\.com|instagr\.am|tiktok\.com|"
+    r"x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|"
     r"t\.me|telegram\.me|telegram\.dog|github\.com|kaggle\.com|"
     r"chromewebstore\.google\.com|chrome\.google\.com/webstore|"
     r"marketplace\.visualstudio\.com|addons\.mozilla\.org)"
@@ -200,6 +202,29 @@ def detect_link(text: str) -> DetectedLink | None:
     # 3. TikTok
     if (host == "tiktok.com" or host.endswith(".tiktok.com")) and path_parts:
         return DetectedLink("tiktok", url, url)
+
+    # 3.5 Twitter / X (status/thread or user profile)
+    if host in (
+        "x.com",
+        "www.x.com",
+        "mobile.x.com",
+        "m.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+        "m.twitter.com",
+        "fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+    ) and path_parts:
+        from services.twitter import extract_tweet_id, extract_twitter_username
+
+        tid = extract_tweet_id(url)
+        if tid:
+            return DetectedLink("twitter_status", url, url)
+        uname = extract_twitter_username(url)
+        if uname and len(path_parts) == 1:
+            return DetectedLink("twitter_profile", url, uname)
 
     # 4. Telegram (single post or public channel)
     if host in ("t.me", "telegram.me", "telegram.dog") and path_parts:
@@ -374,6 +399,14 @@ async def try_handle_smart_link(
         await start_tiktok_link_download(
             update, context, detected.url, chat_id, keep_state=False
         )
+        return True
+
+    if kind == "twitter_status":
+        await run_twitter_thread_reader(update, context, detected.url, chat_id)
+        return True
+
+    if kind == "twitter_profile":
+        await run_twitter_user_tweets(update, context, detected.target, chat_id)
         return True
 
     if kind == "telegram_post":

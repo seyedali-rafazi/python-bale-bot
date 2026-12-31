@@ -32,5 +32,7 @@ env/
 # Runtime & Downloads
 downloads/
 ig_downloads/
+x_downloads/
 kaggle_temp/
+x.com_cookies*
 *.tmp

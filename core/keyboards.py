@@ -30,6 +30,7 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_DL_INSTA),
             KeyboardButton(BTN_PINTEREST),
         ],
+        [KeyboardButton(BTN_TWITTER)],
         [KeyboardButton(BTN_TRANSLATE), KeyboardButton(BTN_WEATHER)],
         [KeyboardButton(BTN_AI), KeyboardButton(BTN_IMAGE_PROCESSING)],
         [KeyboardButton(BTN_TELEGRAM), KeyboardButton(BTN_MUSIC)],
@@ -119,7 +120,6 @@ def get_insta_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_IG_LINK_DL)],
         [KeyboardButton(BTN_IG_USER_SEARCH), KeyboardButton(BTN_IG_GLOBAL_SEARCH)],
-        [KeyboardButton(BTN_IG_STORIES), KeyboardButton(BTN_IG_REEL_AUDIO)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -308,6 +308,16 @@ def get_kaggle_menu_keyboard():
         [KeyboardButton(BTN_KAGGLE_SEARCH)],
         [KeyboardButton(BTN_KAGGLE_POPULAR)],
         [KeyboardButton(BTN_KAGGLE_DL_LINK)],
+        [KeyboardButton(BTN_BACK)],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+@lru_cache(maxsize=1)
+def get_twitter_menu_keyboard():
+    keyboard = [
+        [KeyboardButton(BTN_X_USER_TWEETS)],
+        [KeyboardButton(BTN_X_SEARCH), KeyboardButton(BTN_X_THREAD)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

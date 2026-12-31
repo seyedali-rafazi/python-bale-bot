@@ -131,6 +131,7 @@ DOWNLOAD_CLEANUP_DIRS = [
     "ig_downloads",
     "tg_downloads",
     "kaggle_temp",
+    "x_downloads",
 ]
 
 

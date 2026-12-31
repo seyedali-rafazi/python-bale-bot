@@ -43,8 +43,6 @@ BTN_YT_CACHE_SEARCH_CHANNEL = "🔍 جستجو در کانال"
 BTN_IG_LINK_DL = "🔗 دانلود با لینک (پست/ریلز)"
 BTN_IG_USER_SEARCH = "👤 آخرین پست‌های پیج"
 BTN_IG_GLOBAL_SEARCH = "🔍 جستجوی ریلز و پست"
-BTN_IG_STORIES = "⭕ استوری و پروفایل HD"
-BTN_IG_REEL_AUDIO = "🎵 صدای ریلز / تشخیص آهنگ"
 
 # منو ترجمه
 BTN_TRANSLATE = "🔤 ترجمه متن"
@@ -124,4 +122,10 @@ BTN_BOOK_SEARCH = "🔍 جستجوی کتاب"
 BTN_SOFTWARE = "📦 دانلود نرم‌افزار"
 BTN_SOFTWARE_ANDROID = "📱 دانلود نرم‌افزار اندروید"
 BTN_SOFTWARE_WINDOWS = "💻 دانلود نرم‌افزار ویندوز"
+
+# منوی توییتر / X
+BTN_TWITTER = "𝕏 توییتر / X"
+BTN_X_USER_TWEETS = "👤 آخرین توییت‌های یک کاربر"
+BTN_X_SEARCH = "🔍 جستجو در X"
+BTN_X_THREAD = "🧵 خواندن رشته توییت"
 

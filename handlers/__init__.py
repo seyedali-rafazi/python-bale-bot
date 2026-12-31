@@ -20,8 +20,6 @@ from .menus import (
     btn_ig_link_dl_req,
     btn_ig_user_search_req,
     btn_ig_global_search_req,
-    btn_ig_stories_req,
-    btn_ig_reel_audio_req,
     btn_back_action,
     btn_ai_menu,
     btn_ai_chat_req,
@@ -85,6 +83,10 @@ from .menus import (
     btn_software_menu,
     btn_software_android_req,
     btn_software_windows_req,
+    btn_twitter_req,
+    btn_x_user_tweets_req,
+    btn_x_search_req,
+    btn_x_thread_req,
 )
 from .states import (
     process_state_input,
@@ -132,6 +134,7 @@ from handlers.states.state_web_search import web_search_callback
 from handlers.states.state_kaggle import kaggle_callback_handler
 from handlers.states.state_book import book_callback_handler
 from handlers.states.state_software import software_callback_handler
+from handlers.states.state_twitter import handle_twitter_callback
 
 from .menus.cloud import (
     btn_buy_cloud_menu,
@@ -196,8 +199,6 @@ def register_all_handlers(application):
         BTN_IG_LINK_DL: btn_ig_link_dl_req,
         BTN_IG_USER_SEARCH: btn_ig_user_search_req,
         BTN_IG_GLOBAL_SEARCH: btn_ig_global_search_req,
-        BTN_IG_STORIES: btn_ig_stories_req,
-        BTN_IG_REEL_AUDIO: btn_ig_reel_audio_req,
         BTN_TRANSLATE: btn_tr_help,
         BTN_TR_FA_EN: btn_tr_fa_en_req,
         BTN_TR_EN_FA: btn_tr_en_fa_req,
@@ -242,6 +243,10 @@ def register_all_handlers(application):
         BTN_SOFTWARE: btn_software_menu,
         BTN_SOFTWARE_ANDROID: btn_software_android_req,
         BTN_SOFTWARE_WINDOWS: btn_software_windows_req,
+        BTN_TWITTER: btn_twitter_req,
+        BTN_X_USER_TWEETS: btn_x_user_tweets_req,
+        BTN_X_SEARCH: btn_x_search_req,
+        BTN_X_THREAD: btn_x_thread_req,
         BTN_SUPPORT: btn_support_req,
         BTN_PROFILE: btn_profile_req,
         BTN_CLOUD_STORAGE: btn_cloud_storage_menu,
@@ -343,7 +348,7 @@ def register_all_handlers(application):
     application.add_handler(
         CallbackQueryHandler(
             handle_insta_callback,
-            pattern=r"^ig_(dl|mp3|shazam)_",
+            pattern=r"^ig_dl_",
         )
     )
     application.add_handler(
@@ -363,6 +368,12 @@ def register_all_handlers(application):
     )
     application.add_handler(
         CallbackQueryHandler(software_callback_handler, pattern=r"^dl_soft_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_twitter_callback,
+            pattern=r"^x_(media|tr|txt|thrd|srch)_",
+        )
     )
 
     # هندلرهای پرداخت (فقط یک‌بار)

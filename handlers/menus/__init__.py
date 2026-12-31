@@ -35,8 +35,6 @@ from .instagram import (
     btn_ig_link_dl_req,
     btn_ig_user_search_req,
     btn_ig_global_search_req,
-    btn_ig_stories_req,
-    btn_ig_reel_audio_req,
 )
 
 from .translation import (
@@ -114,5 +112,12 @@ from .software import (
     btn_software_menu,
     btn_software_android_req,
     btn_software_windows_req,
+)
+
+from .twitter import (
+    btn_twitter_req,
+    btn_x_user_tweets_req,
+    btn_x_search_req,
+    btn_x_thread_req,
 )
 

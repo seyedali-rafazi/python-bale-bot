@@ -42,6 +42,7 @@ SECTION_LABELS = {
     "kaggle":           "🗂 کاگل",
     "book":             "📖 کتاب",
     "software":         "📦 نرم‌افزار",
+    "twitter":          "𝕏 توییتر / X",
 }
 
 ALL_SECTIONS = list(SECTION_LABELS.keys())
