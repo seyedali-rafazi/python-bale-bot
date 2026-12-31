@@ -54,6 +54,14 @@ from .yt_blacklist import (
 )
 from .pinterest import get_pinterest_downloads, increment_pinterest_downloads
 from .tiktok import get_tt_downloads, increment_tt_downloads
+from .social import (
+    get_ig_usage,
+    increment_ig_usage,
+    get_twitter_usage,
+    increment_twitter_usage,
+    get_reddit_usage,
+    increment_reddit_usage,
+)
 from .github import get_gh_downloads, increment_gh_downloads
 from .telegram import get_tg_downloads, increment_tg_downloads
 from .kaggle import (

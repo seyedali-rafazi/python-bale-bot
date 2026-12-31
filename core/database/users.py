@@ -105,6 +105,7 @@ async def reset_user_limits(user_id):
         """
         UPDATE users
         SET yt_count = 0, music_count = 0, pinterest_count = 0, tt_dl_count = 0,
+            ig_dl_count = 0, twitter_count = 0, reddit_count = 0,
             gh_count = 0, tg_count = 0, kaggle_count = 0, web_search_dl_count = 0,
             ai_chat_count = 0, arc_fetch_count = 0
         WHERE user_id = $1
@@ -122,12 +123,16 @@ async def reset_all_user_limits():
     await pool.execute(
         """
         UPDATE users SET yt_count = 0, music_count = 0, pinterest_count = 0,
-            tt_dl_count = 0, gh_count = 0, tg_count = 0, kaggle_count = 0,
+            tt_dl_count = 0, ig_dl_count = 0, twitter_count = 0, reddit_count = 0,
+            gh_count = 0, tg_count = 0, kaggle_count = 0,
             web_search_dl_count = 0, ai_chat_count = 0, arc_fetch_count = 0
         WHERE COALESCE(yt_count, 0) != 0
            OR COALESCE(music_count, 0) != 0
            OR COALESCE(pinterest_count, 0) != 0
            OR COALESCE(tt_dl_count, 0) != 0
+           OR COALESCE(ig_dl_count, 0) != 0
+           OR COALESCE(twitter_count, 0) != 0
+           OR COALESCE(reddit_count, 0) != 0
            OR COALESCE(gh_count, 0) != 0
            OR COALESCE(tg_count, 0) != 0
            OR COALESCE(kaggle_count, 0) != 0
@@ -158,6 +163,9 @@ async def get_user_profile_summary(user_id) -> dict | None:
             u.music_count, u.music_date,
             u.pinterest_count, u.pinterest_date,
             u.tt_dl_count, u.tt_dl_date,
+            u.ig_dl_count, u.ig_dl_date,
+            u.twitter_count, u.twitter_date,
+            u.reddit_count, u.reddit_date,
             u.gh_count, u.gh_date,
             u.web_search_dl_count, u.web_search_dl_date,
             u.ai_chat_count, u.ai_chat_date,
@@ -210,6 +218,9 @@ async def get_user_profile_summary(user_id) -> dict | None:
         "music_count": _period_val("music_count", "music_date", today),
         "pinterest_count": _period_val("pinterest_count", "pinterest_date", today),
         "tt_dl_count": _period_val("tt_dl_count", "tt_dl_date", today),
+        "ig_count": _period_val("ig_dl_count", "ig_dl_date", today),
+        "twitter_count": _period_val("twitter_count", "twitter_date", today),
+        "reddit_count": _period_val("reddit_count", "reddit_date", today),
         "gh_count": _period_val("gh_count", "gh_date", today),
         "web_search_count": _period_val("web_search_dl_count", "web_search_dl_date", today),
         "ai_count": _period_val("ai_chat_count", "ai_chat_date", today),

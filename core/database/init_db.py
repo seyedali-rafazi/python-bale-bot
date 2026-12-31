@@ -44,7 +44,11 @@ CREATE TABLE IF NOT EXISTS users (
     arc_fetch_count INTEGER DEFAULT 0,
     arc_fetch_date TEXT,
     ai_chat_count INTEGER DEFAULT 0,
-    ai_chat_date TEXT
+    ai_chat_date TEXT,
+    twitter_count INTEGER DEFAULT 0,
+    twitter_date TEXT,
+    reddit_count INTEGER DEFAULT 0,
+    reddit_date TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_vip_expire
     ON users(vip_expire_date)
@@ -196,6 +200,12 @@ async def init_db():
         await conn.execute("DROP INDEX IF EXISTS idx_yt_cache_views")
         await conn.execute("DROP INDEX IF EXISTS idx_cloud_files_user")
         await conn.execute("ALTER TABLE cloud_files ADD COLUMN IF NOT EXISTS s3_key TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ig_dl_count INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ig_dl_date TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS twitter_count INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS twitter_date TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_count INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_date TEXT")
         await _ensure_float_cloud_columns(conn)
         await _ensure_trigram_indexes(conn)
         await conn.execute("DROP TABLE IF EXISTS user_youtube_archive")

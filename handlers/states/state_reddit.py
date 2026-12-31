@@ -27,7 +27,13 @@ from telegram import (
 from telegram.ext import ContextTypes
 
 from core.constants import BTN_BACK, is_s3_enabled
-from core.database import log_upload_failed, log_upload_success
+from core.database import (
+    get_reddit_usage,
+    increment_reddit_usage,
+    is_vip,
+    log_upload_failed,
+)
+from core.limits import get_limit
 from core.state_manager import StateCache, set_state
 from core.task_utils import (
     bounded_large_upload,
@@ -75,6 +81,23 @@ _COMMENTS_PAGE_SIZE = 5
 _rd_post_cache = StateCache(max_capacity=4000, default_ttl=3600.0)
 _rd_comment_tr_cache = StateCache(max_capacity=4000, default_ttl=1800.0)
 _rd_sort_cache = StateCache(max_capacity=2000, default_ttl=1800.0)
+_pending_rd_ops: dict[str, int] = {}
+
+
+async def _check_reddit_daily_limit(reply_target, user_id: str) -> bool:
+    vip, used = await asyncio.gather(
+        is_vip(user_id),
+        get_reddit_usage(user_id),
+    )
+    max_allowed = get_limit("reddit_usage", vip)
+    pending = _pending_rd_ops.get(str(user_id), 0)
+    if used + pending >= max_allowed:
+        await reply_target.reply_text(
+            f"❌ محدودیت استفاده روزانه ردیت شما ({max_allowed} بار موفق) به پایان رسیده است.\n"
+            "💡 سقف روزانه: ۵ بار برای کاربران رایگان و ۳۰ بار برای اشتراک پرو."
+        )
+        return False
+    return True
 
 
 # =========================================================
@@ -410,7 +433,12 @@ async def _background_send_reddit_media(
     media_items: list[dict[str, Any]],
     post_url: str,
     title: str = "",
+    *,
+    user_id: str | None = None,
+    charge_quota: bool = True,
+    counted_pending: bool = False,
 ) -> None:
+    uid = str(user_id or chat_id)
     processing_msg = await context.bot.send_message(
         chat_id=chat_id,
         text=f"⏳ در حال دانلود {len(media_items)} فایل رسانه از ردیت...",
@@ -463,7 +491,8 @@ async def _background_send_reddit_media(
                 await asyncio.sleep(0.5)
 
         if sent > 0:
-            await log_upload_success("reddit", chat_id)
+            if charge_quota:
+                await increment_reddit_usage(uid)
             try:
                 await processing_msg.delete()
             except Exception:
@@ -475,6 +504,12 @@ async def _background_send_reddit_media(
         await safe_edit_or_reply(processing_msg, "❌ خطایی هنگام ارسال رسانه رخ داد.")
         await log_upload_failed("reddit", chat_id)
     finally:
+        if counted_pending:
+            rem = _pending_rd_ops.get(uid, 0) - 1
+            if rem <= 0:
+                _pending_rd_ops.pop(uid, None)
+            else:
+                _pending_rd_ops[uid] = rem
         for path, _ in downloaded:
             await remove_file_async(path)
 
@@ -514,6 +549,7 @@ async def _send_post_card(
                 media_items,
                 item.get("url") or "",
                 title=item.get("title") or "",
+                charge_quota=False,
             ),
             name=f"rd_media_{chat_id}",
         )
@@ -526,6 +562,7 @@ async def run_reddit_post_link(
     chat_id: str,
     *,
     auto_download_media: bool = True,
+    charge_quota: bool = True,
     reply_target=None,
 ) -> None:
     user = getattr(update, "effective_user", None)
@@ -544,6 +581,9 @@ async def run_reddit_post_link(
         await target_msg.reply_text(
             f"⏳ سقف درخواست‌های ردیت شما پر شده است. لطفاً {retry_after} ثانیه دیگر تلاش کنید."
         )
+        return
+
+    if charge_quota and not await _check_reddit_daily_limit(target_msg, user_id):
         return
 
     async with user_action_lock(user_id, "rd_post", timeout_sec=30) as acquired:
@@ -600,7 +640,8 @@ async def run_reddit_post_link(
         post,
         auto_download_media=auto_download_media,
     )
-    await log_upload_success("reddit", chat_id)
+    if charge_quota:
+        await increment_reddit_usage(user_id)
 
 
 async def run_reddit_subreddit(
@@ -629,6 +670,9 @@ async def run_reddit_subreddit(
         await target_msg.reply_text(
             f"⏳ سقف درخواست‌های ردیت شما پر شده است. لطفاً {retry_after} ثانیه دیگر تلاش کنید."
         )
+        return
+
+    if not await _check_reddit_daily_limit(target_msg, user_id):
         return
 
     sort_labels = {
@@ -693,7 +737,7 @@ async def run_reddit_subreddit(
         header, items, show_subreddit=False
     )
     set_state(chat_id, "waiting_rd_selection", items=compact_items)
-    await log_upload_success("reddit", chat_id)
+    await increment_reddit_usage(user_id)
 
     try:
         await status_msg.delete()
@@ -748,6 +792,9 @@ async def run_reddit_search(
         )
         return
 
+    if not await _check_reddit_daily_limit(target_msg, user_id):
+        return
+
     sort_labels = {
         "relevance": "🎯 مرتبط‌ترین‌ها",
         "top": "🏆 محبوب‌ترین‌ها",
@@ -799,7 +846,7 @@ async def run_reddit_search(
         header, items, show_subreddit=True
     )
     set_state(chat_id, "waiting_rd_selection", items=compact_items)
-    await log_upload_success("reddit", chat_id)
+    await increment_reddit_usage(user_id)
 
     try:
         await status_msg.delete()
@@ -882,6 +929,7 @@ async def handle_reddit_state(
                     selected["url"],
                     chat_id,
                     auto_download_media=False,
+                    charge_quota=False,
                 )
                 return
 
@@ -1143,10 +1191,13 @@ async def handle_reddit_callback(update: Update, context: ContextTypes.DEFAULT_T
         if not media_items:
             await query.message.reply_text("ℹ️ این پست رسانه‌ای برای دانلود ندارد.")
             return
+        if not await _check_reddit_daily_limit(query.message, user_id):
+            return
         async with user_action_lock(user_id, "rd_dl", timeout_sec=10) as acquired:
             if not acquired:
                 await query.message.reply_text("⏳ دانلود قبلی شما در حال انجام است. لطفاً صبر کنید.")
                 return
+            _pending_rd_ops[user_id] = _pending_rd_ops.get(user_id, 0) + 1
             track_task(
                 _background_send_reddit_media(
                     context,
@@ -1154,6 +1205,9 @@ async def handle_reddit_callback(update: Update, context: ContextTypes.DEFAULT_T
                     media_items,
                     entry.get("url") or "",
                     title=entry.get("title") or "",
+                    user_id=user_id,
+                    charge_quota=True,
+                    counted_pending=True,
                 ),
                 name=f"rd_media_{chat_id}",
             )

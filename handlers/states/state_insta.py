@@ -42,9 +42,12 @@ from core.database import (
     reserve_cloud_quota,
     release_cloud_quota,
     record_cloud_upload,
-    log_upload_success,
     log_upload_failed,
+    is_vip,
+    get_ig_usage,
+    increment_ig_usage,
 )
+from core.limits import get_limit
 
 from core.constants import is_s3_enabled
 
@@ -58,6 +61,23 @@ except ImportError:
 MAX_BALE_MEDIA_BYTES = 50 * 1024 * 1024
 
 INSTA_SEMAPHORE = asyncio.Semaphore(5)
+_pending_ig_ops: dict[str, int] = {}
+
+
+async def _check_ig_daily_limit(reply_target, user_id: str) -> bool:
+    vip, used = await asyncio.gather(
+        is_vip(user_id),
+        get_ig_usage(user_id),
+    )
+    max_allowed = get_limit("instagram_usage", vip)
+    pending = _pending_ig_ops.get(str(user_id), 0)
+    if used + pending >= max_allowed:
+        await reply_target.reply_text(
+            f"❌ محدودیت استفاده روزانه اینستاگرام شما ({max_allowed} بار موفق) به پایان رسیده است.\n"
+            "💡 سقف روزانه: ۵ بار برای کاربران رایگان و ۳۰ بار برای اشتراک پرو."
+        )
+        return False
+    return True
 
 
 async def start_insta_download(
@@ -76,15 +96,19 @@ async def start_insta_download(
     if keep_state:
         set_state(chat_id, "waiting_ig_link")
 
+    user = getattr(update, "effective_user", None)
+    user_id = str(user.id) if user else chat_id
+    if not await _check_ig_daily_limit(update.message, user_id):
+        return
+
     if not is_s3_enabled():
-        user = getattr(update, "effective_user", None)
-        user_id = str(user.id) if user else chat_id
         async with user_action_lock(user_id, "insta_dl", timeout_sec=10) as acquired:
             if not acquired:
                 await update.message.reply_text(
                     "⏳ درخواست شما در حال پردازش است. لطفاً صبر کنید."
                 )
                 return
+            _pending_ig_ops[user_id] = _pending_ig_ops.get(user_id, 0) + 1
             track_task(
                 background_download_insta_link(
                     context,
@@ -95,6 +119,8 @@ async def start_insta_download(
                     direct_image_url=direct_image_url,
                     direct_video_url=direct_video_url,
                     carousel_items=carousel_items,
+                    user_id=user_id,
+                    counted_pending=True,
                 ),
                 name=f"insta_tel_{chat_id}",
             )
@@ -227,6 +253,9 @@ async def handle_insta_state(
             )
             return
 
+        if not await _check_ig_daily_limit(update.message, user_id):
+            return
+
         async with user_action_lock(user_id, "insta_search", timeout_sec=30) as acquired:
             if not acquired:
                 await update.message.reply_text(
@@ -282,6 +311,7 @@ async def handle_insta_state(
             header, items, show_owner=False
         )
         set_state(chat_id, "waiting_ig_selection", items=compact_items)
+        await increment_ig_usage(user_id)
         try:
             await status_msg.delete()
         except Exception:
@@ -302,6 +332,9 @@ async def handle_insta_state(
             await update.message.reply_text(
                 f"⏳ سقف جستجوی اینستاگرام شما پر شده است. لطفاً {retry_after} ثانیه دیگر تلاش کنید."
             )
+            return
+
+        if not await _check_ig_daily_limit(update.message, user_id):
             return
 
         async with user_action_lock(user_id, "insta_search", timeout_sec=30) as acquired:
@@ -348,6 +381,7 @@ async def handle_insta_state(
             header, items, show_owner=True
         )
         set_state(chat_id, "waiting_ig_selection", items=compact_items)
+        await increment_ig_usage(user_id)
         try:
             await status_msg.delete()
         except Exception:
@@ -476,7 +510,10 @@ async def background_download_insta_link(
     direct_image_url: str | None = None,
     direct_video_url: str | None = None,
     carousel_items: list[dict] | None = None,
+    user_id: str | None = None,
+    counted_pending: bool = False,
 ):
+    uid = str(user_id or chat_id)
     processing_msg = await context.bot.send_message(
         chat_id=chat_id,
         text="⏳ در حال دانلود از اینستاگرام... لطفا کمی صبر کنید",
@@ -527,7 +564,7 @@ async def background_download_insta_link(
                         if idx < len(downloaded):
                             await asyncio.sleep(0.6)
                     if sent > 0:
-                        await log_upload_success("instagram", chat_id)
+                        await increment_ig_usage(uid)
                         try:
                             await processing_msg.delete()
                         except Exception:
@@ -608,7 +645,7 @@ async def background_download_insta_link(
                         text=f"✅ فایل با موفقیت در فضای ابری ذخیره شد:\n\n📉 حجم کسر شده: {file_size_mb} مگابایت\n⏳ لینک دانلود تا 3 ساعت معتبر است.\n\n🔗 [لینک دانلود]({s3_url})",
                         parse_mode="Markdown",
                     )
-                    await log_upload_success("instagram", chat_id)
+                    await increment_ig_usage(uid)
                     try:
                         await processing_msg.delete()
                     except Exception:
@@ -633,7 +670,7 @@ async def background_download_insta_link(
                     await log_upload_failed("instagram", chat_id)
                     return
 
-                await log_upload_success("instagram", chat_id)
+                await increment_ig_usage(uid)
 
                 try:
                     await processing_msg.delete()
@@ -656,6 +693,12 @@ async def background_download_insta_link(
         await safe_edit_or_reply(processing_msg, "❌ خطای غیرمنتظره‌ای رخ داد.")
         await log_upload_failed("instagram", chat_id)
     finally:
+        if counted_pending:
+            rem = _pending_ig_ops.get(uid, 0) - 1
+            if rem <= 0:
+                _pending_ig_ops.pop(uid, None)
+            else:
+                _pending_ig_ops[uid] = rem
         await remove_file_async(file_path)
         for cp in carousel_paths:
             await remove_file_async(cp)
@@ -694,6 +737,9 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
             if not entry:
                 await query.message.reply_text("❌ نشست منقضی شده است. لطفاً لینک را دوباره بفرستید.")
                 return
+            if not await _check_ig_daily_limit(query.message, user_id):
+                return
+            _pending_ig_ops[user_id] = _pending_ig_ops.get(user_id, 0) + 1
             track_task(
                 background_download_insta_link(
                     context,
@@ -704,6 +750,8 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
                     direct_image_url=entry.get("image_url"),
                     direct_video_url=entry.get("video_url"),
                     carousel_items=entry.get("carousel_items"),
+                    user_id=user_id,
+                    counted_pending=True,
                 ),
                 name=f"insta_tel_{chat_id}",
             )
@@ -716,6 +764,9 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
             if not entry:
                 await query.message.reply_text("❌ نشست منقضی شده است. لطفاً لینک را دوباره بفرستید.")
                 return
+            if not await _check_ig_daily_limit(query.message, user_id):
+                return
+            _pending_ig_ops[user_id] = _pending_ig_ops.get(user_id, 0) + 1
             track_task(
                 background_download_insta_link(
                     context,
@@ -725,6 +776,8 @@ async def handle_insta_callback(update: Update, context: ContextTypes.DEFAULT_TY
                     media_kind=entry.get("media_kind"),
                     direct_image_url=entry.get("image_url"),
                     direct_video_url=entry.get("video_url"),
+                    user_id=user_id,
+                    counted_pending=True,
                 ),
                 name=f"insta_cloud_{chat_id}",
             )

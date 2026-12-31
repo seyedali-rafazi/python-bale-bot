@@ -18,22 +18,23 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_CLOUD_STORAGE),
             KeyboardButton(BTN_BUY_VIP),
         ],
+        [KeyboardButton(BTN_DL_YOUTUBE)],
+        [KeyboardButton(BTN_DL_TIKTOK)],
+        [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT), KeyboardButton(BTN_DL_INSTA)],
+        [
+            KeyboardButton(BTN_PINTEREST),
+            KeyboardButton(BTN_TELEGRAM)
+        ],
+        [KeyboardButton(BTN_RESEARCH), KeyboardButton(BTN_YT_MY_CACHE)],
+        [KeyboardButton(BTN_SOFTWARE)],
         [
             KeyboardButton(BTN_PROGRAMMING),
             KeyboardButton(BTN_GOOGLE_SEARCH),
         ],
-        [KeyboardButton(BTN_DL_YOUTUBE)],
-        [KeyboardButton(BTN_DL_TIKTOK)],
-        [KeyboardButton(BTN_SOFTWARE)],
-        [KeyboardButton(BTN_RESEARCH), KeyboardButton(BTN_YT_MY_CACHE)],
-        [
-            KeyboardButton(BTN_DL_INSTA),
-            KeyboardButton(BTN_PINTEREST),
-        ],
         [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT)],
         [KeyboardButton(BTN_TRANSLATE), KeyboardButton(BTN_WEATHER)],
         [KeyboardButton(BTN_AI), KeyboardButton(BTN_IMAGE_PROCESSING)],
-        [KeyboardButton(BTN_TELEGRAM), KeyboardButton(BTN_MUSIC)],
+        [KeyboardButton(BTN_MUSIC)],
         [KeyboardButton(BTN_SUPPORT)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

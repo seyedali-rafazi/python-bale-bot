@@ -9,7 +9,7 @@ def is_s3_enabled() -> bool:
 
 
 BTN_DL_YOUTUBE = "📺 یوتیوب"
-BTN_DL_INSTA = "📸 دانلود از اینستاگرام"
+BTN_DL_INSTA = "📸 اینستاگرام"
 BTN_WEATHER = "🌤 آب و هوا"
 BTN_YT_VIDEO = "🎥 دانلود ویدیو (تصویری)"
 BTN_YT_AUDIO = "🎵 دانلود فایل صوتی (MP3)"
@@ -52,7 +52,7 @@ BTN_TR_EN_FA = "🇬🇧 انگلیسی به 🇮🇷 فارسی"
 # پشتبانی
 BTN_SUPPORT = "👨‍💻 پشتیبانی و مشکلات"
 BALE_SUPPORT_URL = "https://ble.ir/digiachar_admin"
-BTN_PROFILE = "🪪 حساب کاربری من"
+BTN_PROFILE = "🪪 حساب کاربری"
 BTN_BUY_VIP = "خرید اشتراک 🌟"
 
 # منوی برنامه‌نویسی

@@ -35,7 +35,11 @@ CREATE TABLE IF NOT EXISTS users (
     arc_fetch_count INTEGER DEFAULT 0,
     arc_fetch_date TEXT,
     ai_chat_count INTEGER DEFAULT 0,
-    ai_chat_date TEXT
+    ai_chat_date TEXT,
+    twitter_count INTEGER DEFAULT 0,
+    twitter_date TEXT,
+    reddit_count INTEGER DEFAULT 0,
+    reddit_date TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_vip_expire
     ON users(vip_expire_date)
