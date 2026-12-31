@@ -41,6 +41,8 @@ BTN_YT_CACHE_SEARCH_CHANNEL = "🔍 جستجو در کانال"
 
 #  منوی اینستاگرام
 BTN_IG_LINK_DL = "🔗 دانلود با لینک (پست/ریلز)"
+BTN_IG_USER_SEARCH = "👤 آخرین پست‌های پیج"
+BTN_IG_GLOBAL_SEARCH = "🔍 جستجوی ریلز و پست"
 
 # منو ترجمه
 BTN_TRANSLATE = "🔤 ترجمه متن"

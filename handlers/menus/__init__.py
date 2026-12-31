@@ -33,6 +33,8 @@ from .telegram_menu import (
 from .instagram import (
     btn_ig_req,
     btn_ig_link_dl_req,
+    btn_ig_user_search_req,
+    btn_ig_global_search_req,
 )
 
 from .translation import (

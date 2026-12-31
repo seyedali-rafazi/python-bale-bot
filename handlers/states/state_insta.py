@@ -4,8 +4,9 @@ import os
 import asyncio
 import logging
 import uuid
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton, KeyboardButton, ReplyKeyboardMarkup
 from telegram.ext import ContextTypes
+from core.constants import BTN_BACK
 from core.state_manager import StateCache, set_state
 from core.task_utils import bounded_large_upload, get_file_size_async, load_input_file, remove_file_async, track_task
 from handlers.utils import safe_answer_query, safe_edit_or_reply
@@ -13,6 +14,19 @@ from handlers.utils import safe_answer_query, safe_edit_or_reply
 logger = logging.getLogger(__name__)
 _ig_link_cache = StateCache(max_capacity=2000, default_ttl=3600.0)
 from services.instagram import async_download_instagram
+from services.instagram_search import (
+    IGAuthError,
+    IGNotFoundError,
+    IGPrivateProfileError,
+    IGRateLimitError,
+    IGSearchError,
+    check_ig_search_rate_limit,
+    extract_instagram_username,
+    format_count,
+    get_instagram_user_posts,
+    normalize_search_query,
+    search_instagram_global,
+)
 from services.media_splitter import (
     is_audio_path,
     is_splittable_media_path,
@@ -89,6 +103,72 @@ async def start_insta_download(
     )
 
 
+_MEDIA_KIND_BADGES = {
+    "reel": "🎬 ریلز",
+    "video": "🎥 ویدیو",
+    "carousel": "📚 آلبوم",
+    "photo": "🖼 عکس",
+}
+
+_IG_DOWNLOAD_BTN_PREFIX = "📥 دانلود اینستا "
+
+
+def _build_ig_results_message_and_keyboard(
+    header: str,
+    items: list[dict],
+    *,
+    show_owner: bool = True,
+) -> tuple[str, ReplyKeyboardMarkup, list[dict]]:
+    lines = [header, ""]
+    keyboard: list[list[KeyboardButton]] = []
+    compact_items: list[dict] = []
+
+    for i, item in enumerate(items, 1):
+        badge = _MEDIA_KIND_BADGES.get(item.get("media_kind", ""), "📸 پست")
+        title = item.get("title") or "بدون کپشن"
+        owner = item.get("owner") or ""
+        stats_parts: list[str] = []
+        views_str = format_count(item.get("views"))
+        likes_str = format_count(item.get("likes"))
+        if views_str:
+            stats_parts.append(f"👁 {views_str}")
+        if likes_str:
+            stats_parts.append(f"❤️ {likes_str}")
+
+        meta_parts = [badge]
+        if show_owner and owner:
+            meta_parts.append(f"@{owner}")
+        if stats_parts:
+            meta_parts.append(" | ".join(stats_parts))
+
+        lines.append(f"{i}. {' • '.join(meta_parts)}\n   {title}")
+
+        btn = KeyboardButton(f"{_IG_DOWNLOAD_BTN_PREFIX}{i}")
+        if i % 2 != 0:
+            keyboard.append([btn])
+        else:
+            keyboard[-1].append(btn)
+
+        # Keep Redis state lightweight (only what download needs)
+        compact_items.append(
+            {
+                "url": item["url"],
+                "title": title,
+                "media_kind": item.get("media_kind", "post"),
+            }
+        )
+
+    lines.append("")
+    lines.append("👇 برای دانلود هر مورد، روی دکمه شماره آن بزنید:")
+    keyboard.append([KeyboardButton(BTN_BACK)])
+
+    return (
+        "\n".join(lines),
+        ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        compact_items,
+    )
+
+
 async def handle_insta_state(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -97,12 +177,194 @@ async def handle_insta_state(
     chat_id: str,
     state_data: dict,
 ):
+    user = getattr(update, "effective_user", None)
+    user_id = str(user.id) if user else chat_id
+
     if step == "waiting_ig_link":
         if "instagram.com" not in text and "instagr.am" not in text:
             await update.message.reply_text("❌ لینک نامعتبر است.")
             return
 
         await start_insta_download(update, context, text, chat_id, keep_state=True)
+        return
+
+    if step == "waiting_ig_username":
+        username = extract_instagram_username(text)
+        if not username:
+            await update.message.reply_text(
+                "❌ یوزرنیم نامعتبر است. لطفاً یوزرنیم معتبر (مثلاً `cristiano` یا `@cristiano`) یا لینک پروفایل بفرستید."
+            )
+            return
+
+        allowed, retry_after = await check_ig_search_rate_limit(user_id)
+        if not allowed:
+            await update.message.reply_text(
+                f"⏳ سقف جستجوی اینستاگرام شما پر شده است. لطفاً {retry_after} ثانیه دیگر تلاش کنید."
+            )
+            return
+
+        async with user_action_lock(user_id, "insta_search", timeout_sec=30) as acquired:
+            if not acquired:
+                await update.message.reply_text(
+                    "⏳ جستجوی قبلی شما در حال انجام است. لطفاً صبر کنید."
+                )
+                return
+
+            status_msg = await update.message.reply_text(
+                f"⏳ در حال دریافت آخرین پست‌ها و ریلزهای @{username}..."
+            )
+            try:
+                profile = await get_instagram_user_posts(username, limit=10)
+            except IGPrivateProfileError as e:
+                await safe_edit_or_reply(status_msg, f"🔒 {e}")
+                return
+            except IGNotFoundError as e:
+                await safe_edit_or_reply(status_msg, f"❌ {e}")
+                return
+            except IGRateLimitError as e:
+                await safe_edit_or_reply(status_msg, f"⚠️ {e}")
+                return
+            except IGAuthError as e:
+                logger.warning("IG Auth error during profile lookup: %s", e)
+                await safe_edit_or_reply(
+                    status_msg,
+                    "⚠️ سرویس جستجوی اینستاگرام موقتاً نیاز به تمدید نشست دارد. لطفاً کمی بعد تلاش کنید.",
+                )
+                return
+            except IGSearchError as e:
+                await safe_edit_or_reply(status_msg, f"❌ {e}")
+                return
+            except Exception:
+                logger.exception("Instagram profile search failed for %s", username)
+                await safe_edit_or_reply(
+                    status_msg, "❌ خطایی در دریافت پست‌های پیج رخ داد."
+                )
+                return
+
+        items = profile.get("items") or []
+        if not items:
+            await safe_edit_or_reply(
+                status_msg, f"📭 پستی در پیج @{profile.get('username', username)} یافت نشد."
+            )
+            return
+
+        followers_str = format_count(profile.get("followers"))
+        full_name = profile.get("full_name") or profile.get("username", username)
+        header = f"👤 آخرین پست‌ها و ریلزهای {full_name} (@{profile.get('username', username)})"
+        if followers_str:
+            header += f" • 👥 {followers_str}"
+
+        res_text, reply_markup, compact_items = _build_ig_results_message_and_keyboard(
+            header, items, show_owner=False
+        )
+        set_state(chat_id, "waiting_ig_selection", items=compact_items)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(res_text, reply_markup=reply_markup)
+        return
+
+    if step == "waiting_ig_global_search":
+        query = normalize_search_query(text)
+        if len(query) < 2:
+            await update.message.reply_text(
+                "❌ لطفاً حداقل ۲ کاراکتر برای جستجو وارد کنید."
+            )
+            return
+
+        allowed, retry_after = await check_ig_search_rate_limit(user_id)
+        if not allowed:
+            await update.message.reply_text(
+                f"⏳ سقف جستجوی اینستاگرام شما پر شده است. لطفاً {retry_after} ثانیه دیگر تلاش کنید."
+            )
+            return
+
+        async with user_action_lock(user_id, "insta_search", timeout_sec=30) as acquired:
+            if not acquired:
+                await update.message.reply_text(
+                    "⏳ جستجوی قبلی شما در حال انجام است. لطفاً صبر کنید."
+                )
+                return
+
+            status_msg = await update.message.reply_text(
+                f"⏳ در حال جستجوی ریلز و پست برای «{query}»..."
+            )
+            try:
+                items = await search_instagram_global(query, limit=10)
+            except IGRateLimitError as e:
+                await safe_edit_or_reply(status_msg, f"⚠️ {e}")
+                return
+            except IGAuthError as e:
+                logger.warning("IG Auth error during global search: %s", e)
+                await safe_edit_or_reply(
+                    status_msg,
+                    "⚠️ سرویس جستجوی اینستاگرام موقتاً نیاز به تمدید نشست دارد. لطفاً کمی بعد تلاش کنید.",
+                )
+                return
+            except IGSearchError as e:
+                await safe_edit_or_reply(status_msg, f"❌ {e}")
+                return
+            except Exception:
+                logger.exception("Instagram global search failed for '%s'", query)
+                await safe_edit_or_reply(
+                    status_msg, "❌ خطایی در جستجوی اینستاگرام رخ داد."
+                )
+                return
+
+        if not items:
+            await safe_edit_or_reply(
+                status_msg,
+                f"❌ نتیجه‌ای برای «{query}» پیدا نشد. کلمه کلیدی یا هشتگ دیگری امتحان کنید.",
+            )
+            return
+
+        header = f"🔍 نتایج جستجوی اینستاگرام برای «{query}»:"
+        res_text, reply_markup, compact_items = _build_ig_results_message_and_keyboard(
+            header, items, show_owner=True
+        )
+        set_state(chat_id, "waiting_ig_selection", items=compact_items)
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(res_text, reply_markup=reply_markup)
+        return
+
+    if step == "waiting_ig_selection":
+        items = state_data.get("items") or []
+        if not items:
+            await update.message.reply_text(
+                "❌ لیست منقضی شده است. لطفاً دوباره جستجو کنید."
+            )
+            return
+
+        raw_num = text
+        if text.startswith(_IG_DOWNLOAD_BTN_PREFIX):
+            raw_num = text[len(_IG_DOWNLOAD_BTN_PREFIX):].strip()
+
+        if raw_num.isdigit():
+            index = int(raw_num) - 1
+            if index < 0 or index >= len(items):
+                await update.message.reply_text(
+                    f"❌ لطفاً عددی بین 1 تا {len(items)} انتخاب کنید."
+                )
+                return
+
+            selected = items[index]
+            await start_insta_download(
+                update,
+                context,
+                selected["url"],
+                chat_id,
+                keep_state=False,
+            )
+            return
+
+        await update.message.reply_text(
+            f"👇 لطفاً یکی از دکمه‌های دانلود (1 تا {len(items)}) را بزنید یا «{BTN_BACK}» را انتخاب کنید."
+        )
+        return
 
 
 async def background_download_insta_link(

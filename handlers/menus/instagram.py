@@ -24,3 +24,25 @@ async def btn_ig_link_dl_req(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "🔗 لطفاً لینک پست یا ریلز اینستاگرام را ارسال کنید:",
         reply_markup=get_back_only_keyboard(),
     )
+
+
+async def btn_ig_user_search_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_membership(update, context):
+        return
+    chat_id = str(update.effective_chat.id)
+    set_state(chat_id, "waiting_ig_username")
+    await update.message.reply_text(
+        "👤 لطفاً یوزرنیم پیج (مثلاً `cristiano` یا `@cristiano`) یا لینک پروفایل عمومی را بفرستید:",
+        reply_markup=get_back_only_keyboard(),
+    )
+
+
+async def btn_ig_global_search_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_membership(update, context):
+        return
+    chat_id = str(update.effective_chat.id)
+    set_state(chat_id, "waiting_ig_global_search")
+    await update.message.reply_text(
+        "🔍 لطفاً موضوع، کلمه کلیدی یا هشتگ مورد نظر خود را برای جستجوی ریلز و پست بفرستید:",
+        reply_markup=get_back_only_keyboard(),
+    )
