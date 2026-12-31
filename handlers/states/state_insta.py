@@ -726,6 +726,65 @@ async def background_download_insta_stories(
         await log_upload_failed("instagram", chat_id)
 
 
+async def _download_reel_and_extract_mp3(
+    link: str,
+    *,
+    direct_video_url: str | None = None,
+    max_seconds: int = 300,
+) -> tuple[str | None, str | None]:
+    """
+    Download a Reel/video and extract MP3 audio reliably.
+    Handles Instagram DASH reels where direct CDN video_url may lack an audio stream
+    by automatically falling back to yt-dlp (which merges video + audio).
+    Returns (mp3_path, error_reason).
+    """
+    img_exts = (".jpg", ".jpeg", ".png", ".webp")
+    candidates: list[str] = []
+
+    async def _try_extract(vpath: str | None) -> str | None:
+        if not vpath or not await asyncio.to_thread(os.path.exists, vpath):
+            return None
+        if vpath.lower().endswith(img_exts):
+            return None
+        out_mp3 = os.path.join(IG_DOWNLOAD_DIR, f"{uuid.uuid4().hex}_reel.mp3")
+        ok = await async_extract_audio_to_mp3(vpath, out_mp3, max_seconds=max_seconds)
+        if ok and await asyncio.to_thread(os.path.exists, out_mp3):
+            if await get_file_size_async(out_mp3) > 1024:
+                return out_mp3
+        await remove_file_async(out_mp3)
+        return None
+
+    try:
+        # Attempt 1: fast direct CDN video URL (if provided)
+        if direct_video_url:
+            async with INSTA_SEMAPHORE:
+                cdn_path = await async_download_cdn_url(
+                    direct_video_url, default_ext="mp4", timeout_sec=45.0
+                )
+            if cdn_path:
+                candidates.append(cdn_path)
+                mp3_path = await _try_extract(cdn_path)
+                if mp3_path:
+                    return mp3_path, None
+
+        # Attempt 2: yt-dlp (merges separate DASH video + audio tracks)
+        async with INSTA_SEMAPHORE:
+            yt_path = await async_download_instagram(link, timeout_sec=60.0)
+        if yt_path:
+            candidates.append(yt_path)
+            if yt_path.lower().endswith(img_exts):
+                return None, "no_video"
+            mp3_path = await _try_extract(yt_path)
+            if mp3_path:
+                return mp3_path, None
+            return None, "no_audio"
+
+        return None, "download_failed"
+    finally:
+        for p in candidates:
+            await remove_file_async(p)
+
+
 async def background_extract_reel_mp3(
     context,
     chat_id: str,
@@ -737,27 +796,19 @@ async def background_extract_reel_mp3(
         chat_id=chat_id,
         text="🎵 در حال دانلود ریلز و استخراج صدای MP3...",
     )
-    video_path = None
     mp3_path = None
     try:
-        async with INSTA_SEMAPHORE:
-            if direct_video_url:
-                video_path = await async_download_cdn_url(
-                    direct_video_url, default_ext="mp4", timeout_sec=45.0
-                )
-            if not video_path:
-                video_path = await async_download_instagram(link, timeout_sec=60.0)
-
-        if not video_path or not await asyncio.to_thread(os.path.exists, video_path):
-            await safe_edit_or_reply(status_msg, "❌ دانلود ویدیو برای استخراج صدا ناموفق بود.")
-            await log_upload_failed("instagram", chat_id)
-            return
-
-        mp3_path = os.path.join(IG_DOWNLOAD_DIR, f"{uuid.uuid4().hex}_reel.mp3")
-        await safe_edit_or_reply(status_msg, "🎧 در حال تبدیل به فایل صوتی MP3...")
-        ok = await async_extract_audio_to_mp3(video_path, mp3_path, max_seconds=300)
-        if not ok or not await asyncio.to_thread(os.path.exists, mp3_path):
-            await safe_edit_or_reply(status_msg, "❌ استخراج صدا از این ویدیو ناموفق بود.")
+        mp3_path, reason = await _download_reel_and_extract_mp3(
+            link, direct_video_url=direct_video_url, max_seconds=300
+        )
+        if not mp3_path:
+            if reason == "no_video":
+                msg = "❌ این لینک عکس است و ویدیویی برای استخراج صدا ندارد."
+            elif reason == "no_audio":
+                msg = "❌ این ویدیو فاقد ترک صوتی (بی‌صدا) است و صدایی برای استخراج ندارد."
+            else:
+                msg = "❌ دانلود ویدیو برای استخراج صدا ناموفق بود."
+            await safe_edit_or_reply(status_msg, msg)
             await log_upload_failed("instagram", chat_id)
             return
 
@@ -780,7 +831,6 @@ async def background_extract_reel_mp3(
         await safe_edit_or_reply(status_msg, "❌ خطایی در استخراج صدای ریلز رخ داد.")
         await log_upload_failed("instagram", chat_id)
     finally:
-        await remove_file_async(video_path)
         await remove_file_async(mp3_path)
 
 
@@ -795,25 +845,19 @@ async def background_identify_reel_song(
         chat_id=chat_id,
         text="🎙 در حال دریافت ریلز و تشخیص آهنگ آن...",
     )
-    video_path = None
     mp3_path = None
     try:
-        async with INSTA_SEMAPHORE:
-            if direct_video_url:
-                video_path = await async_download_cdn_url(
-                    direct_video_url, default_ext="mp4", timeout_sec=45.0
-                )
-            if not video_path:
-                video_path = await async_download_instagram(link, timeout_sec=60.0)
-
-        if not video_path or not await asyncio.to_thread(os.path.exists, video_path):
-            await safe_edit_or_reply(status_msg, "❌ دانلود ویدیو برای تشخیص آهنگ ناموفق بود.")
-            return
-
-        mp3_path = os.path.join(IG_DOWNLOAD_DIR, f"{uuid.uuid4().hex}_shazam.mp3")
-        ok = await async_extract_audio_to_mp3(video_path, mp3_path, max_seconds=45)
-        if not ok or not await asyncio.to_thread(os.path.exists, mp3_path):
-            await safe_edit_or_reply(status_msg, "❌ استخراج نمونه صوتی برای تشخیص آهنگ ناموفق بود.")
+        mp3_path, reason = await _download_reel_and_extract_mp3(
+            link, direct_video_url=direct_video_url, max_seconds=45
+        )
+        if not mp3_path:
+            if reason == "no_video":
+                msg = "❌ این لینک عکس است و صدایی برای تشخیص آهنگ ندارد."
+            elif reason == "no_audio":
+                msg = "❌ این ویدیو بی‌صدا است و آهنگی برای تشخیص ندارد."
+            else:
+                msg = "❌ دانلود ویدیو برای تشخیص آهنگ ناموفق بود."
+            await safe_edit_or_reply(status_msg, msg)
             return
 
         await safe_edit_or_reply(status_msg, "🔍 در حال جستجوی اثر در پایگاه داده موسیقی...")
@@ -847,7 +891,6 @@ async def background_identify_reel_song(
         logger.error("Insta Identify Error | user=%s | error=%s", chat_id, e, exc_info=True)
         await safe_edit_or_reply(status_msg, "❌ خطایی در تشخیص آهنگ ریلز رخ داد.")
     finally:
-        await remove_file_async(video_path)
         await remove_file_async(mp3_path)
 
 
