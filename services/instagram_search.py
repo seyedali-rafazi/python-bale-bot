@@ -121,6 +121,14 @@ class _CookieBundle:
 
 _cookie_cache: dict[str, _CookieBundle] = {}
 _cookie_rr_index = 0
+_anon_bundle = _CookieBundle(
+    path="<anonymous>",
+    mtime=0.0,
+    cookie_header="",
+    csrftoken="",
+    has_session=False,
+)
+_no_cookie_warned = False
 
 # Local fallback for per-user rate limit when Redis is unavailable
 _local_user_rate: OrderedDict[str, list[float]] = OrderedDict()
@@ -290,7 +298,7 @@ def _parse_netscape_cookies(path: str) -> _CookieBundle | None:
                     continue
                 if line.startswith("#HttpOnly_"):
                     line = line[len("#HttpOnly_"):]
-                parts = line.split("\t")
+                parts = line.split("\t") if "\t" in line else line.split()
                 if len(parts) < 7:
                     continue
                 domain, _, _, _, _, name, value = parts[:7]
@@ -318,19 +326,47 @@ def _parse_netscape_cookies(path: str) -> _CookieBundle | None:
 
 
 def _acquire_cookie_bundle() -> _CookieBundle:
-    """Select an available (non-cooled-down) cookie bundle using round-robin."""
-    global _cookie_rr_index
+    """
+    Select an available (non-cooled-down) cookie bundle using round-robin.
+    Falls back to anonymous web requests if no cookie file with sessionid exists.
+    """
+    global _cookie_rr_index, _no_cookie_warned
     paths = _get_cookie_file_paths()
     bundles: list[_CookieBundle] = []
+    missing_paths: list[str] = []
+    no_session_paths: list[str] = []
+
     for p in paths:
+        if not os.path.isfile(p):
+            missing_paths.append(os.path.abspath(p))
+            continue
         b = _parse_netscape_cookies(p)
         if b is not None and b.has_session:
             bundles.append(b)
-
-    if not bundles:
-        raise IGAuthError("فایل کوکی معتبر اینستاگرام (insta_cookies.txt) یافت نشد یا sessionid ندارد.")
+        else:
+            no_session_paths.append(os.path.abspath(p))
 
     now = time.monotonic()
+
+    if not bundles:
+        if not _no_cookie_warned:
+            _no_cookie_warned = True
+            logger.warning(
+                "[IG Search] No authenticated IG cookie found (missing=%s, no_sessionid=%s). "
+                "Falling back to anonymous mode (rate-limited by Instagram).",
+                missing_paths,
+                no_session_paths,
+            )
+        if _anon_bundle.cooldown_until > now:
+            if _anon_bundle.cooldown_reason == "auth":
+                raise IGAuthError(
+                    "اینستاگرام برای این جستجو نیاز به فایل کوکی معتبر (insta_cookies.txt با sessionid) دارد."
+                )
+            raise IGRateLimitError(
+                "اینستاگرام موقتاً محدودیت درخواست اعمال کرده است. چند دقیقه بعد تلاش کنید."
+            )
+        return _anon_bundle
+
     n = len(bundles)
     for offset in range(n):
         idx = (_cookie_rr_index + offset) % n
@@ -368,8 +404,9 @@ def _build_ig_headers(bundle: _CookieBundle, referer: str = "https://www.instagr
         "X-Requested-With": "XMLHttpRequest",
         "Referer": referer,
         "Origin": "https://www.instagram.com",
-        "Cookie": bundle.cookie_header,
     }
+    if bundle.cookie_header:
+        headers["Cookie"] = bundle.cookie_header
     if bundle.csrftoken:
         headers["X-CSRFToken"] = bundle.csrftoken
     return headers
