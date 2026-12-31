@@ -43,7 +43,11 @@ from core.task_utils import remove_file_async
 from services.cache_service import cache_get, cache_set
 from services.http_client import get_http_session
 from services.redis_client import get_async_redis, mark_redis_failure
-from services.youtube import get_ytdlp_executable
+from services.youtube import (
+    async_download_youtube_audio,
+    get_base_search_cmd,
+    get_ytdlp_executable,
+)
 from services.zip_utils import build_zip_and_split
 
 load_dotenv()
@@ -196,6 +200,10 @@ class SoundCloudTooLargeError(SoundCloudError):
 
 class SoundCloudGeoBlockedError(SoundCloudError):
     """Track is unavailable or blocked in the server region."""
+
+
+class SoundCloudDrmError(SoundCloudError):
+    """Track is DRM-encrypted on SoundCloud and no fallback audio was found."""
 
 
 # =========================================================
@@ -605,6 +613,9 @@ def normalize_api_track(raw: dict[str, Any]) -> dict[str, Any]:
     monetization = str(raw.get("monetization_model") or "").upper()
     transcodings = _normalize_transcodings(raw)
     all_snipped = bool(transcodings) and all(tc.get("snipped") for tc in transcodings)
+    is_drm = bool(transcodings) and all(
+        "encrypted" in tc.get("protocol", "") for tc in transcodings
+    )
     is_preview = (
         policy == "SNIP"
         or (monetization == "SUB_HIGH_TIER" and duration_sec <= 35 and full_duration_sec > 45)
@@ -635,6 +646,7 @@ def normalize_api_track(raw: dict[str, Any]) -> dict[str, Any]:
         "track_authorization": (raw.get("track_authorization") or "").strip(),
         "is_preview": is_preview,
         "is_blocked": is_blocked,
+        "is_drm": is_drm,
         "transcodings": transcodings,
     }
 
@@ -662,6 +674,7 @@ def _normalize_ytdlp_track(entry: dict[str, Any]) -> dict[str, Any]:
         "track_authorization": "",
         "is_preview": False,
         "is_blocked": False,
+        "is_drm": False,
         "transcodings": [],
     }
 
@@ -1089,8 +1102,15 @@ def _select_best_transcoding(transcodings: list[dict[str, Any]]) -> dict[str, An
     """
     Prefer direct progressive MP3 (fastest, zero subprocesses),
     then HLS MP3 (fast zero-reencode copy), then HLS Opus/AAC.
+    Excludes DRM-encrypted HLS streams (`cbc-encrypted-hls`, `ctr-encrypted-hls`).
     """
     if not transcodings:
+        return None
+
+    playable = [
+        tc for tc in transcodings if "encrypted" not in str(tc.get("protocol") or "").lower()
+    ]
+    if not playable:
         return None
 
     def _score(tc: dict[str, Any]) -> int:
@@ -1108,7 +1128,7 @@ def _select_best_transcoding(transcodings: list[dict[str, Any]]) -> dict[str, An
             return base + 20
         return base + 10
 
-    ranked = sorted(transcodings, key=_score, reverse=True)
+    ranked = sorted(playable, key=_score, reverse=True)
     return ranked[0] if ranked else None
 
 
@@ -1208,7 +1228,8 @@ async def _download_hls_stream(
     return True
 
 
-async def _download_via_ytdlp(track_url: str, out_dir: str, file_stem: str) -> str | None:
+async def _download_via_ytdlp(track_url: str, out_dir: str, file_stem: str) -> tuple[str | None, bool]:
+    """Return (file_path, is_drm_error)."""
     out_tmpl = os.path.join(out_dir, f"{file_stem}.%(ext)s")
     max_mb = max(1, SOUNDCLOUD_MAX_BYTES // (1024 * 1024))
     cmd = _base_ytdlp_cmd()
@@ -1229,16 +1250,208 @@ async def _download_via_ytdlp(track_url: str, out_dir: str, file_stem: str) -> s
     )
     rc, _, err = await _run_subprocess(cmd, timeout_sec=SOUNDCLOUD_DL_TIMEOUT_SEC)
     if rc != 0:
-        logger.warning("yt-dlp SoundCloud download failed: %s", err[:250])
-        return None
+        is_drm = "drm protected" in (err or "").lower()
+        if not is_drm:
+            logger.warning("yt-dlp SoundCloud download failed: %s", err[:250])
+        return None, is_drm
     matches = glob.glob(os.path.join(out_dir, f"{file_stem}.*"))
     for path in matches:
         if path.lower().endswith(".mp3") and os.path.getsize(path) > 1024:
-            return path
+            return path, False
     for path in matches:
         if os.path.getsize(path) > 1024:
-            return path
-    return None
+            return path, False
+    return None, False
+
+
+_UNWANTED_YT_VARIANTS = (
+    "live",
+    "cover",
+    "karaoke",
+    "instrumental",
+    "slowed",
+    "sped up",
+    "nightcore",
+    "8d",
+    "reaction",
+    "1 hour",
+    "tutorial",
+    "concert",
+)
+
+
+def _score_yt_candidate(
+    cand_title: str,
+    cand_uploader: str,
+    cand_duration: int,
+    *,
+    expected_title: str,
+    expected_artist: str,
+    expected_duration: int,
+) -> float:
+    score = 0.0
+    lt = (cand_title or "").lower()
+    lu = (cand_uploader or "").lower()
+    exp_t = (expected_title or "").lower()
+    exp_a = (expected_artist or "").lower()
+
+    if expected_duration > 0 and cand_duration > 0:
+        diff = abs(cand_duration - expected_duration)
+        if diff <= 3:
+            score += 60.0
+        elif diff <= 8:
+            score += 45.0
+        elif diff <= 20:
+            score += 25.0
+        elif diff <= 45:
+            score += 5.0
+        else:
+            score -= min(80.0, diff * 0.5)
+
+    if "topic" in lu or "official audio" in lt or "vevo" in lu:
+        score += 18.0
+    if "audio" in lt or "lyrics" in lt:
+        score += 6.0
+    if exp_a and (exp_a in lt or exp_a in lu):
+        score += 12.0
+
+    for bad in _UNWANTED_YT_VARIANTS:
+        if bad in lt and bad not in exp_t:
+            score -= 35.0
+
+    return score
+
+
+async def find_youtube_fallback_video_id(
+    title: str,
+    artist: str = "",
+    expected_duration_sec: int = 0,
+) -> str | None:
+    """Find the closest studio-audio YouTube video ID for a SoundCloud DRM / Go+ track."""
+    clean_title = (title or "").strip()
+    clean_artist = (artist or "").strip()
+    if not clean_title and not clean_artist:
+        return None
+
+    if clean_artist and clean_title and not clean_title.lower().startswith(clean_artist.lower()):
+        base_q = f"{clean_artist} - {clean_title}"
+    else:
+        base_q = clean_title or clean_artist
+
+    ckey = _cache_key("ytmatch", f"{base_q}:{expected_duration_sec // 5}")
+    cached = await cache_get(ckey)
+    if isinstance(cached, str) and cached:
+        return cached
+
+    async def _search() -> str | None:
+        cmd = get_base_search_cmd()
+        cmd.extend(
+            [
+                "--flat-playlist",
+                "--print",
+                "%(id)s|||%(title)s|||%(duration)s|||%(uploader)s",
+                "--skip-download",
+                f"ytsearch5:{base_q} audio",
+            ]
+        )
+        async with _api_semaphore:
+            rc, out, err = await _run_subprocess(cmd, timeout_sec=35.0)
+        if rc != 0 or not out.strip():
+            logger.debug("YouTube fallback search failed for '%s': %s", base_q, err[:200])
+            return None
+
+        best_id: str | None = None
+        best_score = -1e9
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or "|||" not in line:
+                continue
+            parts = line.split("|||")
+            if len(parts) < 2:
+                continue
+            vid = parts[0].strip()
+            ctitle = parts[1].strip()
+            dur_raw = parts[2].strip() if len(parts) > 2 else ""
+            uploader = parts[3].strip() if len(parts) > 3 else ""
+            if not vid or len(vid) < 6:
+                continue
+            try:
+                cdur = int(round(float(dur_raw))) if dur_raw and dur_raw.upper() != "NA" else 0
+            except ValueError:
+                cdur = 0
+            sc_val = _score_yt_candidate(
+                ctitle,
+                uploader,
+                cdur,
+                expected_title=clean_title,
+                expected_artist=clean_artist,
+                expected_duration=expected_duration_sec,
+            )
+            if sc_val > best_score:
+                best_score = sc_val
+                best_id = vid
+
+        if best_id:
+            await cache_set(ckey, best_id, ttl_sec=24 * 3600)
+        return best_id
+
+    return await _dedup_inflight(ckey, _search)
+
+
+async def async_download_youtube_fallback_track(
+    track: dict[str, Any],
+    *,
+    out_dir: str | None = None,
+    album_name: str = "",
+    embed_metadata: bool = True,
+) -> dict[str, Any]:
+    """Download a DRM / Go+ SoundCloud track via YouTube Music match with SoundCloud's tags & artwork."""
+    title = track.get("title") or "بدون عنوان"
+    artist = track.get("artist") or "ناشناس"
+    expected_dur = int(track.get("full_duration_sec") or track.get("duration_sec") or 0)
+
+    vid = await find_youtube_fallback_video_id(title, artist, expected_dur)
+    if not vid:
+        raise SoundCloudDrmError(
+            "این ترک در ساندکلاد دارای محافظت DRM است و نسخه جایگزین آن یافت نشد."
+        )
+
+    yt_path = await async_download_youtube_audio(vid, max_filesize=SOUNDCLOUD_MAX_BYTES)
+    if yt_path == "TOO_LARGE":
+        raise SoundCloudTooLargeError("حجم فایل صوتی از سقف مجاز سرور بیشتر است.")
+    if not yt_path or not await asyncio.to_thread(os.path.isfile, yt_path):
+        raise SoundCloudDrmError(
+            "این ترک در ساندکلاد دارای محافظت DRM است و دانلود نسخه جایگزین ناموفق بود."
+        )
+
+    target_dir = out_dir or DOWNLOAD_DIR
+    os.makedirs(target_dir, exist_ok=True)
+    final_path = os.path.join(target_dir, f"sc_yt_{uuid.uuid4().hex[:10]}.mp3")
+    await asyncio.to_thread(shutil.move, yt_path, final_path)
+
+    if embed_metadata:
+        final_path = await _embed_mp3_metadata_and_cover(
+            final_path,
+            title=title,
+            artist=artist,
+            album=album_name,
+            genre=track.get("genre") or "",
+            year=track.get("release_year") or "",
+            artwork_url=track.get("artwork_url"),
+        )
+
+    file_size = await asyncio.to_thread(os.path.getsize, final_path)
+    return {
+        "file_path": final_path,
+        "file_size": file_size,
+        "title": title,
+        "artist": artist,
+        "duration_sec": expected_dur,
+        "artwork_url": track.get("artwork_url"),
+        "is_preview": False,
+        "url": track.get("url") or "",
+        "source": "youtube_fallback",
+    }
 
 
 async def async_download_soundcloud_artwork(artwork_url: str | None) -> bytes | None:
@@ -1325,9 +1538,12 @@ async def async_download_soundcloud_track(
     out_dir: str | None = None,
     album_name: str = "",
     embed_metadata: bool = True,
+    allow_yt_fallback: bool = True,
 ) -> dict[str, Any]:
     """
     Download a single SoundCloud track to MP3 with embedded ID3 tags & artwork.
+    Automatically falls back to duration-matched YouTube Music audio when SoundCloud
+    serves only DRM-encrypted streams (`cbc-encrypted-hls` / `ctr-encrypted-hls`).
     Caller is responsible for deleting `result['file_path']` after upload.
     """
     if isinstance(track_or_url, str):
@@ -1348,15 +1564,35 @@ async def async_download_soundcloud_track(
     if track.get("is_blocked"):
         raise SoundCloudGeoBlockedError("این ترک در منطقه سرور در دسترس نیست (Geo-blocked).")
 
+    transcodings = track.get("transcodings") or []
+    best_tc = _select_best_transcoding(transcodings)
+    is_drm_only = bool(track.get("is_drm")) or (bool(transcodings) and best_tc is None)
+
+    if is_drm_only:
+        if allow_yt_fallback:
+            logger.info(
+                "SoundCloud track %s (%s - %s) is DRM-protected; using YouTube Music fallback",
+                track.get("id"),
+                track.get("artist"),
+                track.get("title"),
+            )
+            return await async_download_youtube_fallback_track(
+                track,
+                out_dir=out_dir,
+                album_name=album_name,
+                embed_metadata=embed_metadata,
+            )
+        raise SoundCloudDrmError("این ترک در ساندکلاد دارای محافظت DRM است و قابل دانلود مستقیم نیست.")
+
     target_dir = out_dir or DOWNLOAD_DIR
     os.makedirs(target_dir, exist_ok=True)
     req_id = uuid.uuid4().hex[:10]
     raw_mp3 = os.path.join(target_dir, f"sc_{req_id}.mp3")
     final_path: str | None = None
+    ytdlp_hit_drm = False
 
     async with _download_semaphore:
-        # 1) Fast path: api-v2 transcodings (progressive MP3 -> HLS MP3 -> HLS Opus)
-        best_tc = _select_best_transcoding(track.get("transcodings") or [])
+        # 1) Fast path: api-v2 playable transcodings (progressive MP3 -> HLS MP3 -> HLS Opus)
         if best_tc:
             stream_url = await _resolve_transcoding_stream_url(
                 best_tc,
@@ -1375,10 +1611,21 @@ async def async_download_soundcloud_track(
 
         # 2) Resilient fallback: yt-dlp
         if not final_path and track.get("url"):
-            final_path = await _download_via_ytdlp(track["url"], target_dir, f"sc_{req_id}")
+            final_path, ytdlp_hit_drm = await _download_via_ytdlp(
+                track["url"], target_dir, f"sc_{req_id}"
+            )
 
     if not final_path or not os.path.isfile(final_path):
         await remove_file_async(raw_mp3)
+        if ytdlp_hit_drm and allow_yt_fallback:
+            return await async_download_youtube_fallback_track(
+                track,
+                out_dir=out_dir,
+                album_name=album_name,
+                embed_metadata=embed_metadata,
+            )
+        if ytdlp_hit_drm:
+            raise SoundCloudDrmError("این ترک در ساندکلاد دارای محافظت DRM است و قابل دانلود مستقیم نیست.")
         raise SoundCloudError("دانلود فایل صوتی از ساندکلاد ناموفق بود.")
 
     if embed_metadata:
@@ -1402,6 +1649,7 @@ async def async_download_soundcloud_track(
         "artwork_url": track.get("artwork_url"),
         "is_preview": bool(track.get("is_preview")),
         "url": track.get("url") or "",
+        "source": "soundcloud",
     }
 
 

@@ -52,10 +52,10 @@ from core.task_utils import (
 from handlers.ensure_membership import ensure_membership
 from handlers.utils import safe_answer_query, safe_edit_or_reply
 from services.media_splitter import send_media_with_split
-from services.music import async_search_track as yt_search_music_track
 from services.rate_limiter import user_action_lock
 from services.soundcloud import (
     SOUNDCLOUD_ZIP_MAX_TRACKS,
+    SoundCloudDrmError,
     SoundCloudError,
     SoundCloudGeoBlockedError,
     SoundCloudNotFoundError,
@@ -64,6 +64,7 @@ from services.soundcloud import (
     async_download_soundcloud_artwork,
     async_download_soundcloud_set_zip,
     async_download_soundcloud_track,
+    async_download_youtube_fallback_track,
     check_soundcloud_rate_limit,
     extract_soundcloud_url,
     format_count,
@@ -74,7 +75,6 @@ from services.soundcloud import (
     search_soundcloud_sets,
     search_soundcloud_tracks,
 )
-from services.youtube import async_download_youtube_audio
 from services.zip_utils import format_merge_instructions, part_display_filename
 
 try:
@@ -157,6 +157,7 @@ def _store_track(chat_id: str, track: dict[str, Any], album_name: str = "") -> s
         "track_authorization": track.get("track_authorization") or "",
         "is_preview": bool(track.get("is_preview")),
         "is_blocked": bool(track.get("is_blocked")),
+        "is_drm": bool(track.get("is_drm")),
         "transcodings": track.get("transcodings") or [],
         "album_name": album_name,
     }
@@ -528,7 +529,12 @@ async def _bg_download_single_track(
             except BadRequest:
                 pass
 
-        caption_extra = "⚠️ نسخه پیش‌نمایش ۳۰ ثانیه‌ای (Go+)" if dl.get("is_preview") else "🎧 SoundCloud"
+        if dl.get("is_preview"):
+            caption_extra = "⚠️ نسخه پیش‌نمایش ۳۰ ثانیه‌ای (Go+)"
+        elif dl.get("source") == "youtube_fallback":
+            caption_extra = "🎧 SoundCloud (نسخه کامل تطبیق‌یافته)"
+        else:
+            caption_extra = "🎧 SoundCloud"
         await send_media_with_split(
             context.bot,
             chat_id,
@@ -590,46 +596,31 @@ async def _bg_download_yt_fallback(
     chat_id: str,
     track: dict[str, Any],
 ) -> None:
-    """Fallback to YouTube Music when a SoundCloud track is Go+ (30s preview)."""
+    """Fallback to duration-matched YouTube Music with SoundCloud's original tags & cover art."""
     title = track.get("title") or ""
     artist = track.get("artist") or ""
-    query = f"{artist} {title}".strip()
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
-        text=f"🔍 در حال جستجوی نسخه کامل در یوتیوب موزیک...\n🎧 {title}",
+        text=f"🔍 در حال جستجو و دانلود نسخه کامل...\n🎧 {title}",
     )
     file_path: str | None = None
     try:
-        results = await yt_search_music_track(query, limit=5)
-        if not results:
-            await safe_edit_or_reply(
-                status_msg,
-                "❌ نسخه کاملی برای این ترک در یوتیوب موزیک پیدا نشد.",
-            )
-            return
-
-        best = results[0]
-        try:
-            await status_msg.edit_text("⏳ نسخه کامل پیدا شد! در حال دانلود MP3...")
-        except BadRequest:
-            pass
-
-        file_path = await async_download_youtube_audio(best["id"])
-        if not file_path or not await asyncio.to_thread(os.path.exists, file_path):
-            await safe_edit_or_reply(status_msg, "❌ دانلود نسخه کامل ناموفق بود.")
-            await log_upload_failed("soundcloud", chat_id)
-            return
-
-        safe_name = make_safe_filename(title, artist)
+        dl = await async_download_youtube_fallback_track(
+            track,
+            album_name=track.get("album_name") or "",
+            embed_metadata=True,
+        )
+        file_path = dl["file_path"]
+        safe_name = make_safe_filename(dl["title"], dl["artist"])
         await send_media_with_split(
             context.bot,
             chat_id,
             file_path,
             media_type="audio",
             filename=f"{safe_name}.mp3",
-            title=title or best.get("name") or "Track",
-            performer=artist,
-            caption=f"🎧 {title} — {artist}\n✅ نسخه کامل (تطبیق‌یافته از یوتیوب موزیک)",
+            title=dl["title"],
+            performer=dl["artist"],
+            caption=f"🎧 {dl['title']} — {dl['artist']}\n✅ نسخه کامل (تطبیق‌یافته با تگ و کاور ساندکلاد)",
             read_timeout=120,
             write_timeout=120,
             connect_timeout=60,
@@ -639,6 +630,9 @@ async def _bg_download_yt_fallback(
             await status_msg.delete()
         except BadRequest:
             pass
+    except SoundCloudError as e:
+        await safe_edit_or_reply(status_msg, f"❌ {e}")
+        await log_upload_failed("soundcloud", chat_id)
     except Exception as e:
         logger.error("SoundCloud YT fallback error | user=%s | err=%s", chat_id, e, exc_info=True)
         await safe_edit_or_reply(status_msg, "❌ خطایی در دریافت نسخه کامل رخ داد.")
