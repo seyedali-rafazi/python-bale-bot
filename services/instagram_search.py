@@ -49,6 +49,8 @@ IG_GQL_WAIT_SEC = max(2.0, float(os.getenv("IG_GQL_WAIT_SEC", "6.0")))
 
 IG_PROFILE_CACHE_TTL = max(60, int(os.getenv("IG_PROFILE_CACHE_TTL", "900")))       # 15 min
 IG_SEARCH_CACHE_TTL = max(60, int(os.getenv("IG_SEARCH_CACHE_TTL", "1200")))        # 20 min
+IG_STORIES_CACHE_TTL = max(60, int(os.getenv("IG_STORIES_CACHE_TTL", "300")))       # 5 min
+IG_CAROUSEL_CACHE_TTL = max(60, int(os.getenv("IG_CAROUSEL_CACHE_TTL", "1800")))    # 30 min
 IG_NEGATIVE_CACHE_TTL = max(30, int(os.getenv("IG_NEGATIVE_CACHE_TTL", "120")))     # 2 min
 
 IG_CIRCUIT_429_COOLDOWN_SEC = max(30.0, float(os.getenv("IG_CIRCUIT_429_COOLDOWN_SEC", "180")))
@@ -109,6 +111,8 @@ _ig_last_request_ts = 0.0
 
 _inflight_profiles: dict[str, asyncio.Task] = {}
 _inflight_searches: dict[str, asyncio.Task] = {}
+_inflight_stories: dict[str, asyncio.Task] = {}
+_inflight_carousels: dict[str, asyncio.Task] = {}
 
 
 @dataclass
@@ -469,19 +473,13 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         or default_owner
     )
 
-    # Extract direct CDN URLs (for instant photo downloads & video fallback)
+    # Extract direct CDN URLs & full carousel slides (for instant photo/carousel downloads & video fallback)
     image_url = ""
     candidates = (node.get("image_versions2") or {}).get("candidates") or []
     if candidates and isinstance(candidates[0], dict):
         image_url = str(candidates[0].get("url") or "")
     if not image_url:
         image_url = str(node.get("display_url") or "")
-    if not image_url:
-        carousel = node.get("carousel_media") or []
-        if carousel and isinstance(carousel[0], dict):
-            c_cands = (carousel[0].get("image_versions2") or {}).get("candidates") or []
-            if c_cands and isinstance(c_cands[0], dict):
-                image_url = str(c_cands[0].get("url") or "")
 
     video_url = ""
     v_versions = node.get("video_versions") or []
@@ -489,6 +487,42 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         video_url = str(v_versions[0].get("url") or "")
     if not video_url:
         video_url = str(node.get("video_url") or "")
+
+    carousel_items: list[dict[str, str]] = []
+    raw_carousel = node.get("carousel_media") or []
+    if isinstance(raw_carousel, list) and raw_carousel:
+        for slide in raw_carousel[:15]:
+            if not isinstance(slide, dict):
+                continue
+            s_vid = ""
+            sv = slide.get("video_versions") or []
+            if sv and isinstance(sv[0], dict):
+                s_vid = str(sv[0].get("url") or "")
+            s_img = ""
+            sc = (slide.get("image_versions2") or {}).get("candidates") or []
+            if sc and isinstance(sc[0], dict):
+                s_img = str(sc[0].get("url") or "")
+            if s_vid or s_img:
+                s_kind = "video" if (s_vid or slide.get("media_type") == 2) else "photo"
+                carousel_items.append(
+                    {"media_kind": s_kind, "video_url": s_vid, "image_url": s_img}
+                )
+    else:
+        sidecar_edges = (node.get("edge_sidecar_to_children") or {}).get("edges") or []
+        for edge in sidecar_edges[:15]:
+            s_node = edge.get("node") if isinstance(edge, dict) else None
+            if not isinstance(s_node, dict):
+                continue
+            s_vid = str(s_node.get("video_url") or "")
+            s_img = str(s_node.get("display_url") or "")
+            if s_vid or s_img:
+                s_kind = "video" if (s_vid or s_node.get("is_video")) else "photo"
+                carousel_items.append(
+                    {"media_kind": s_kind, "video_url": s_vid, "image_url": s_img}
+                )
+
+    if not image_url and carousel_items:
+        image_url = carousel_items[0].get("image_url") or ""
 
     return {
         "id": str(shortcode),
@@ -501,6 +535,7 @@ def _parse_graphql_node(node: dict[str, Any], default_owner: str = "") -> dict[s
         "taken_at": int(node.get("taken_at") or node.get("taken_at_timestamp") or 0),
         "image_url": image_url,
         "video_url": video_url,
+        "carousel_items": carousel_items,
     }
 
 
@@ -565,18 +600,45 @@ def _walk_graphql_payload(
         return
 
     if isinstance(obj, dict):
-        # Capture target profile metadata when present
+        # Capture target profile metadata (including HD avatar & bio) when present
         if target_username and isinstance(obj.get("username"), str):
             uname = obj["username"].lower()
-            if uname == target_username and ("follower_count" in obj or "is_private" in obj or "full_name" in obj):
+            if uname == target_username and (
+                "follower_count" in obj
+                or "is_private" in obj
+                or "full_name" in obj
+                or "hd_profile_pic_url_info" in obj
+                or "profile_pic_url_hd" in obj
+                or "profile_pic_url" in obj
+            ):
                 if obj.get("full_name"):
                     profile_meta["full_name"] = str(obj["full_name"])
+                if obj.get("biography") is not None and not profile_meta.get("bio"):
+                    profile_meta["bio"] = str(obj.get("biography") or "").strip()
                 if obj.get("follower_count") is not None:
                     profile_meta["followers"] = int(obj["follower_count"] or 0)
                 elif isinstance(obj.get("edge_followed_by"), dict):
                     profile_meta["followers"] = int(obj["edge_followed_by"].get("count") or 0)
+                if obj.get("following_count") is not None:
+                    profile_meta["following"] = int(obj["following_count"] or 0)
+                if obj.get("media_count") is not None:
+                    profile_meta["media_count"] = int(obj["media_count"] or 0)
                 if "is_private" in obj:
                     profile_meta["is_private"] = bool(obj["is_private"])
+                if "is_verified" in obj:
+                    profile_meta["is_verified"] = bool(obj["is_verified"])
+
+                # Prefer highest-resolution avatar URL
+                hd_info = obj.get("hd_profile_pic_url_info")
+                hd_url = (
+                    (hd_info.get("url") if isinstance(hd_info, dict) else None)
+                    or obj.get("profile_pic_url_hd")
+                )
+                if hd_url:
+                    profile_meta["avatar_url"] = str(hd_url)
+                elif obj.get("profile_pic_url") and not profile_meta.get("avatar_url"):
+                    profile_meta["avatar_url"] = str(obj["profile_pic_url"])
+
                 profile_meta["found_user"] = True
 
         # Capture media object
@@ -809,6 +871,8 @@ async def _fetch_profile_posts_uncached(username: str, limit: int) -> dict[str, 
     return {
         "username": username,
         "full_name": meta.get("full_name") or username,
+        "bio": meta.get("bio") or "",
+        "avatar_url": meta.get("avatar_url") or "",
         "followers": int(meta.get("followers") or 0),
         "is_private": bool(meta.get("is_private", False)),
         "items": items[:limit],
@@ -928,3 +992,372 @@ async def search_instagram_global(query_raw: str, limit: int = 10) -> list[dict[
     finally:
         if _inflight_searches.get(cache_key) is task:
             _inflight_searches.pop(cache_key, None)
+
+
+# =========================================================
+# Feature 3: Stories & HD Profile Avatar
+# =========================================================
+
+
+def _extract_stories_from_payload(
+    obj: Any,
+    stories: list[dict[str, Any]],
+    seen: set[str],
+    profile_meta: dict[str, Any],
+    *,
+    target_username: str,
+    limit: int = 15,
+    depth: int = 0,
+) -> None:
+    """Recursively extract active story items and HD profile metadata from IG GraphQL/REST payloads."""
+    if depth > 12:
+        return
+
+    if isinstance(obj, dict):
+        # Capture profile info (HD avatar, bio, followers, is_private)
+        if isinstance(obj.get("username"), str) and obj["username"].lower() == target_username:
+            if obj.get("full_name"):
+                profile_meta["full_name"] = str(obj["full_name"])
+            if obj.get("biography") is not None and not profile_meta.get("bio"):
+                profile_meta["bio"] = str(obj.get("biography") or "").strip()
+            if obj.get("follower_count") is not None:
+                profile_meta["followers"] = int(obj["follower_count"] or 0)
+            if "is_private" in obj:
+                profile_meta["is_private"] = bool(obj["is_private"])
+            hd_info = obj.get("hd_profile_pic_url_info")
+            hd_url = (
+                (hd_info.get("url") if isinstance(hd_info, dict) else None)
+                or obj.get("profile_pic_url_hd")
+            )
+            if hd_url:
+                profile_meta["avatar_url"] = str(hd_url)
+            elif obj.get("profile_pic_url") and not profile_meta.get("avatar_url"):
+                profile_meta["avatar_url"] = str(obj["profile_pic_url"])
+            profile_meta["found_user"] = True
+
+        # Detect story reels container: {"user": {...}, "items": [...]}
+        raw_items = obj.get("items")
+        if isinstance(raw_items, list) and raw_items and len(stories) < limit:
+            owner_obj = obj.get("user")
+            owner_uname = (
+                str(owner_obj.get("username") or "").lower()
+                if isinstance(owner_obj, dict)
+                else ""
+            )
+            # Only collect story items belonging to target_username (avoid trays of other users)
+            if not owner_uname or owner_uname == target_username:
+                for st in raw_items:
+                    if len(stories) >= limit:
+                        break
+                    if not isinstance(st, dict):
+                        continue
+                    # Story items have expiring_at or (pk/id + image_versions2/video_versions without shortcode)
+                    if not (st.get("expiring_at") or st.get("video_versions") or st.get("image_versions2")):
+                        continue
+                    sid = str(st.get("pk") or st.get("id") or "")
+                    if not sid or sid in seen:
+                        continue
+                    st_owner = (
+                        str((st.get("user") or {}).get("username") or "").lower()
+                        if isinstance(st.get("user"), dict)
+                        else owner_uname
+                    )
+                    if st_owner and st_owner != target_username:
+                        continue
+
+                    v_versions = st.get("video_versions") or []
+                    video_url = (
+                        str(v_versions[0].get("url") or "")
+                        if v_versions and isinstance(v_versions[0], dict)
+                        else ""
+                    )
+                    candidates = (st.get("image_versions2") or {}).get("candidates") or []
+                    image_url = (
+                        str(candidates[0].get("url") or "")
+                        if candidates and isinstance(candidates[0], dict)
+                        else ""
+                    )
+                    if not video_url and not image_url:
+                        continue
+
+                    media_kind = "video" if (video_url or st.get("media_type") == 2) else "photo"
+                    seen.add(sid)
+                    stories.append(
+                        {
+                            "id": sid,
+                            "media_kind": media_kind,
+                            "video_url": video_url,
+                            "image_url": image_url,
+                            "taken_at": int(st.get("taken_at") or 0),
+                            "url": f"https://www.instagram.com/stories/{target_username}/{sid.split('_')[0]}/",
+                        }
+                    )
+
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _extract_stories_from_payload(
+                    v,
+                    stories,
+                    seen,
+                    profile_meta,
+                    target_username=target_username,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+    elif isinstance(obj, list):
+        for v in obj:
+            if isinstance(v, (dict, list)):
+                _extract_stories_from_payload(
+                    v,
+                    stories,
+                    seen,
+                    profile_meta,
+                    target_username=target_username,
+                    limit=limit,
+                    depth=depth + 1,
+                )
+
+
+async def _fetch_user_stories_and_avatar_uncached(username: str, limit: int = 15) -> dict[str, Any]:
+    """
+    Open /stories/{username}/ in shared Playwright browser to intercept active stories + HD avatar.
+    If no active stories exist (redirect to profile) or avatar wasn't captured, also reads profile metadata.
+    """
+    bundle = _acquire_cookie_bundle()
+    stories: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    profile_meta: dict[str, Any] = {}
+    got_stories_event = asyncio.Event()
+    auth_tripped = False
+    rate_tripped = False
+
+    async with _IG_API_SEMAPHORE:
+        async with heavy_chromium_semaphore:
+            await _pace_ig_api()
+            manager = get_browser_manager()
+            context = None
+            page = None
+            try:
+                context = await manager.new_context(user_agent=_IG_USER_AGENT)
+                if bundle.pw_cookies:
+                    await context.add_cookies(bundle.pw_cookies)
+
+                page = await context.new_page()
+
+                async def _block_heavy(route):
+                    try:
+                        if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
+                            await route.abort()
+                        else:
+                            await route.continue_()
+                    except Exception:
+                        pass
+
+                await page.route("**/*", _block_heavy)
+
+                async def _on_resp(resp):
+                    nonlocal rate_tripped
+                    try:
+                        rurl = resp.url
+                        if "/api/graphql" not in rurl and "/api/v1/" not in rurl:
+                            return
+                        if resp.status == 429:
+                            rate_tripped = True
+                            return
+                        if resp.status != 200:
+                            return
+                        data = await resp.json()
+                        if not isinstance(data, dict):
+                            return
+                        before = len(stories)
+                        _extract_stories_from_payload(
+                            data,
+                            stories,
+                            seen,
+                            profile_meta,
+                            target_username=username,
+                            limit=limit,
+                        )
+                        if len(stories) > before and len(stories) >= 1:
+                            got_stories_event.set()
+                    except Exception:
+                        pass
+
+                page.on("response", lambda resp: asyncio.create_task(_on_resp(resp)))
+
+                # 1) Load profile page first to reliably get HD avatar, bio, followers & privacy status
+                await page.goto(
+                    f"https://www.instagram.com/{username}/",
+                    wait_until="domcontentloaded",
+                    timeout=IG_PAGE_TIMEOUT_MS,
+                )
+                await page.wait_for_timeout(2200)
+
+                final_url = (page.url or "").lower()
+                if "/accounts/login" in final_url or "/challenge" in final_url:
+                    auth_tripped = True
+                else:
+                    if not profile_meta.get("found_user"):
+                        try:
+                            body_text = (await page.inner_text("body"))[:1500].lower()
+                            if "this account is private" in body_text or "این حساب خصوصی است" in body_text:
+                                profile_meta["is_private"] = True
+                            elif (
+                                "sorry, this page isn't available" in body_text
+                                or "page isn't available" in body_text
+                            ):
+                                profile_meta["not_found"] = True
+                        except Exception:
+                            pass
+
+                    # 2) If public & exists, navigate to /stories/{username}/ in the SAME context (fast!)
+                    if not profile_meta.get("not_found") and not profile_meta.get("is_private"):
+                        try:
+                            await page.goto(
+                                f"https://www.instagram.com/stories/{username}/",
+                                wait_until="domcontentloaded",
+                                timeout=IG_PAGE_TIMEOUT_MS,
+                            )
+                            try:
+                                await asyncio.wait_for(got_stories_event.wait(), timeout=5.0)
+                                # Small grace window for all story items in the response to settle
+                                await page.wait_for_timeout(600)
+                            except asyncio.TimeoutError:
+                                pass
+                        except Exception as e:
+                            logger.debug("[IG Stories] Story page load note for %s: %s", username, e)
+            finally:
+                if page is not None:
+                    try:
+                        await page.close()
+                    except Exception:
+                        pass
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        pass
+
+    if auth_tripped:
+        _trip_bundle_cooldown(bundle, "auth", IG_CIRCUIT_AUTH_COOLDOWN_SEC)
+        raise IGAuthError("کوکی اینستاگرام منقضی شده یا نیاز به تأیید دارد.")
+
+    if rate_tripped and not profile_meta.get("found_user") and not stories:
+        _trip_bundle_cooldown(bundle, "rate_limit", IG_CIRCUIT_429_COOLDOWN_SEC)
+        raise IGRateLimitError("محدودیت موقت اینستاگرام (429). لطفاً چند دقیقه بعد تلاش کنید.")
+
+    if profile_meta.get("not_found") and not profile_meta.get("found_user"):
+        raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
+
+    if not profile_meta.get("found_user") and not stories:
+        raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
+
+    return {
+        "username": username,
+        "full_name": profile_meta.get("full_name") or username,
+        "bio": profile_meta.get("bio") or "",
+        "avatar_url": profile_meta.get("avatar_url") or "",
+        "followers": int(profile_meta.get("followers") or 0),
+        "is_private": bool(profile_meta.get("is_private", False)),
+        "stories": stories[:limit],
+    }
+
+
+async def get_instagram_user_stories(username_raw: str, limit: int = 15) -> dict[str, Any]:
+    """
+    Fetch HD profile avatar, bio, and active 24h stories for a username.
+    Uses L2 Redis cache (5 min) + singleflight deduplication.
+    """
+    username = extract_instagram_username(username_raw)
+    if not username:
+        raise IGNotFoundError("نام کاربری وارد شده نامعتبر است.")
+
+    limit = max(1, min(int(limit), 15))
+    cache_key = f"ig:stories:v1:{username}:{limit}"
+    neg_key = f"ig:profile:neg:v2:{username}"
+
+    cached = await cache_get(cache_key)
+    if isinstance(cached, dict) and "stories" in cached:
+        return cached
+
+    neg = await cache_get(neg_key)
+    if isinstance(neg, dict) and neg.get("reason") == "not_found":
+        raise IGNotFoundError(f"پیج @{username} پیدا نشد.")
+
+    existing_task = _inflight_stories.get(cache_key)
+    if existing_task is not None and not existing_task.done():
+        return await asyncio.shield(existing_task)
+
+    async def _run() -> dict[str, Any]:
+        try:
+            res = await _fetch_user_stories_and_avatar_uncached(username, limit=limit)
+            await cache_set(cache_key, res, ttl_sec=IG_STORIES_CACHE_TTL)
+            return res
+        except IGNotFoundError:
+            await cache_set(neg_key, {"reason": "not_found"}, ttl_sec=IG_NEGATIVE_CACHE_TTL)
+            raise
+
+    task = asyncio.create_task(_run())
+    _inflight_stories[cache_key] = task
+    try:
+        return await task
+    finally:
+        if _inflight_stories.get(cache_key) is task:
+            _inflight_stories.pop(cache_key, None)
+
+
+# =========================================================
+# Feature 4: Full Carousel Resolver (for direct /p/ links)
+# =========================================================
+
+
+async def resolve_instagram_post_slides(post_url: str) -> list[dict[str, str]]:
+    """
+    Resolve all slides (photos & videos) for an Instagram post/carousel URL via GraphQL interception.
+    Cached in Redis for 30 min with singleflight deduplication.
+    """
+    m = _POST_HREF_RE.search(post_url or "")
+    if not m:
+        return []
+    shortcode = m.group(2)
+    cache_key = f"ig:carousel:v1:{shortcode}"
+
+    cached = await cache_get(cache_key)
+    if isinstance(cached, list):
+        return cached
+
+    existing_task = _inflight_carousels.get(cache_key)
+    if existing_task is not None and not existing_task.done():
+        return await asyncio.shield(existing_task)
+
+    async def _run() -> list[dict[str, str]]:
+        canonical_url = f"https://www.instagram.com/p/{shortcode}/"
+        items, _ = await _browse_instagram_and_collect(canonical_url, limit=3)
+        slides: list[dict[str, str]] = []
+        for item in items:
+            if item.get("id") == shortcode:
+                if item.get("carousel_items"):
+                    slides = item["carousel_items"]
+                elif item.get("video_url") or item.get("image_url"):
+                    slides = [
+                        {
+                            "media_kind": "video" if item.get("video_url") else "photo",
+                            "video_url": item.get("video_url") or "",
+                            "image_url": item.get("image_url") or "",
+                        }
+                    ]
+                break
+        await cache_set(
+            cache_key,
+            slides,
+            ttl_sec=IG_CAROUSEL_CACHE_TTL if slides else IG_NEGATIVE_CACHE_TTL,
+        )
+        return slides
+
+    task = asyncio.create_task(_run())
+    _inflight_carousels[cache_key] = task
+    try:
+        return await task
+    finally:
+        if _inflight_carousels.get(cache_key) is task:
+            _inflight_carousels.pop(cache_key, None)

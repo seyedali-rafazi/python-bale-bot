@@ -20,6 +20,8 @@ from .menus import (
     btn_ig_link_dl_req,
     btn_ig_user_search_req,
     btn_ig_global_search_req,
+    btn_ig_stories_req,
+    btn_ig_reel_audio_req,
     btn_back_action,
     btn_ai_menu,
     btn_ai_chat_req,
@@ -194,6 +196,8 @@ def register_all_handlers(application):
         BTN_IG_LINK_DL: btn_ig_link_dl_req,
         BTN_IG_USER_SEARCH: btn_ig_user_search_req,
         BTN_IG_GLOBAL_SEARCH: btn_ig_global_search_req,
+        BTN_IG_STORIES: btn_ig_stories_req,
+        BTN_IG_REEL_AUDIO: btn_ig_reel_audio_req,
         BTN_TRANSLATE: btn_tr_help,
         BTN_TR_FA_EN: btn_tr_fa_en_req,
         BTN_TR_EN_FA: btn_tr_en_fa_req,
@@ -339,7 +343,7 @@ def register_all_handlers(application):
     application.add_handler(
         CallbackQueryHandler(
             handle_insta_callback,
-            pattern=r"^ig_dl_",
+            pattern=r"^ig_(dl|mp3|shazam)_",
         )
     )
     application.add_handler(

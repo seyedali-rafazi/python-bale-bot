@@ -119,6 +119,7 @@ def get_insta_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_IG_LINK_DL)],
         [KeyboardButton(BTN_IG_USER_SEARCH), KeyboardButton(BTN_IG_GLOBAL_SEARCH)],
+        [KeyboardButton(BTN_IG_STORIES), KeyboardButton(BTN_IG_REEL_AUDIO)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

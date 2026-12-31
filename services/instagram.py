@@ -152,6 +152,57 @@ async def _fetch_og_image_url(post_url: str) -> str | None:
     return None
 
 
+async def async_download_cdn_url(
+    media_url: str,
+    *,
+    default_ext: str = "jpg",
+    timeout_sec: float = 45.0,
+) -> str | None:
+    """Download a single Instagram CDN image or video URL (used for stories, HD avatars, carousel slides)."""
+    req_id = uuid.uuid4().hex
+    return await _download_direct_cdn_media(
+        media_url, req_id, default_ext=default_ext, timeout_sec=timeout_sec
+    )
+
+
+async def async_download_instagram_carousel(
+    slides: list[dict],
+    *,
+    max_slides: int = 10,
+    timeout_sec: float = 45.0,
+) -> list[tuple[str, str]]:
+    """
+    Download all slides of an Instagram carousel with bounded concurrency (3 at a time).
+    Returns ordered list of (file_path, media_kind) tuples.
+    """
+    sem = asyncio.Semaphore(3)
+    target_slides = slides[:max_slides]
+
+    async def _dl_one(slide: dict) -> tuple[str, str] | None:
+        kind = slide.get("media_kind") or "photo"
+        url = slide.get("video_url") if kind == "video" else slide.get("image_url")
+        if not url:
+            url = slide.get("image_url") or slide.get("video_url") or ""
+        if not url:
+            return None
+        default_ext = "mp4" if kind == "video" else "jpg"
+        async with sem:
+            path = await async_download_cdn_url(
+                url, default_ext=default_ext, timeout_sec=timeout_sec
+            )
+            if path:
+                actual_kind = "video" if path.lower().endswith(".mp4") else "photo"
+                return path, actual_kind
+            return None
+
+    raw = await asyncio.gather(*(_dl_one(s) for s in target_slides), return_exceptions=True)
+    results: list[tuple[str, str]] = []
+    for item in raw:
+        if isinstance(item, tuple):
+            results.append(item)
+    return results
+
+
 async def async_download_instagram(
     url: str,
     timeout_sec: float = 60.0,
