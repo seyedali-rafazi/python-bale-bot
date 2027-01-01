@@ -95,6 +95,7 @@ from .menus import (
     btn_sc_link_req,
     btn_sc_search_track_req,
     btn_sc_search_set_req,
+    handle_admin_callback,
 )
 from .states import (
     process_state_input,
@@ -404,6 +405,9 @@ def register_all_handlers(application):
             handle_soundcloud_callback,
             pattern=r"^sc_(dl|cov|yt|spg|sflt|set|setpg|setzip|setzdest|sspg|ssflt)_",
         )
+    )
+    application.add_handler(
+        CallbackQueryHandler(handle_admin_callback, pattern=r"^adm_")
     )
 
     # هندلرهای پرداخت (فقط یک‌بار)

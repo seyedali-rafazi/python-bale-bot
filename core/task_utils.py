@@ -9,11 +9,15 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from typing import AsyncIterator, Coroutine, Optional, Set
 
 logger = logging.getLogger(__name__)
 
 _tracked_tasks: Set[asyncio.Task] = set()
+_task_meta: dict[asyncio.Task, tuple[int, float]] = {}
+_task_by_seq: dict[int, asyncio.Task] = {}
+_task_seq_counter = 0
 MAX_CONCURRENT_LARGE_UPLOADS = max(
     2, int(os.getenv("MAX_CONCURRENT_LARGE_UPLOADS", "4"))
 )
@@ -29,6 +33,9 @@ async def bounded_large_upload():
 
 def _on_task_done(task: asyncio.Task) -> None:
     _tracked_tasks.discard(task)
+    meta = _task_meta.pop(task, None)
+    if meta is not None:
+        _task_by_seq.pop(meta[0], None)
     if task.cancelled():
         return
     try:
@@ -49,10 +56,82 @@ def track_task(coro: Coroutine, *, name: Optional[str] = None) -> asyncio.Task:
     Create an asyncio.Task and retain a strong reference until completion.
     Prevents tasks from being garbage-collected mid-flight and allows clean shutdown.
     """
+    global _task_seq_counter
     task = asyncio.create_task(coro, name=name) if name else asyncio.create_task(coro)
+    _task_seq_counter += 1
+    seq = _task_seq_counter
     _tracked_tasks.add(task)
+    _task_meta[task] = (seq, time.monotonic())
+    _task_by_seq[seq] = task
     task.add_done_callback(_on_task_done)
     return task
+
+
+def _classify_task_category(name: str) -> str:
+    n = (name or "").lower()
+    if n.startswith("admin_broadcast"):
+        return "broadcast"
+    if "yt" in n or "youtube" in n:
+        return "youtube"
+    if "insta" in n or n.startswith("ig_"):
+        return "instagram"
+    if "tiktok" in n or n.startswith("tt_"):
+        return "tiktok"
+    if "twitter" in n or n.startswith("x_"):
+        return "twitter"
+    if "reddit" in n or n.startswith("rd_"):
+        return "reddit"
+    if "soundcloud" in n or n.startswith("sc_"):
+        return "soundcloud"
+    if "github" in n or n.startswith("gh_"):
+        return "github"
+    if "kaggle" in n:
+        return "kaggle"
+    if "music" in n:
+        return "music"
+    if "smart_web" in n or "web" in n:
+        return "web"
+    return "other"
+
+
+def get_active_tasks_snapshot(limit: int = 15) -> dict:
+    """Return a lightweight snapshot of live background tasks and upload slots."""
+    now = time.monotonic()
+    items = []
+    by_category: dict[str, int] = {}
+
+    for task in list(_tracked_tasks):
+        if task.done():
+            continue
+        seq, started_at = _task_meta.get(task, (0, now))
+        name = task.get_name() or "unnamed"
+        elapsed = max(0.0, now - started_at)
+        cat = _classify_task_category(name)
+        by_category[cat] = by_category.get(cat, 0) + 1
+        items.append({"id": seq, "name": name, "category": cat, "elapsed_sec": elapsed})
+
+    items.sort(key=lambda x: x["elapsed_sec"], reverse=True)
+    sem_val = getattr(_large_upload_semaphore, "_value", MAX_CONCURRENT_LARGE_UPLOADS)
+    available = max(0, min(MAX_CONCURRENT_LARGE_UPLOADS, int(sem_val)))
+    in_use = max(0, MAX_CONCURRENT_LARGE_UPLOADS - available)
+
+    return {
+        "total": len(items),
+        "upload_slots_max": MAX_CONCURRENT_LARGE_UPLOADS,
+        "upload_slots_available": available,
+        "upload_slots_in_use": in_use,
+        "by_category": by_category,
+        "tasks": items[: max(1, limit)],
+    }
+
+
+def cancel_tracked_task_by_id(task_seq: int) -> bool:
+    """Cancel a single live tracked task by its snapshot sequence id."""
+    task = _task_by_seq.get(int(task_seq))
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
 
 
 async def cancel_tracked_tasks(timeout: float = 10.0) -> None:

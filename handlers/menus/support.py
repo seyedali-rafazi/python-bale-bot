@@ -6,6 +6,7 @@ from telegram import (
 )
 from telegram.ext import ContextTypes
 
+from core.admin import is_admin_id
 from core.constants import BALE_SUPPORT_URL
 from core.database import (
     get_user_profile_summary,
@@ -139,4 +140,15 @@ async def btn_profile_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
 {cloud_info_text}
 """
 
-    await update.message.reply_text(profile_text.strip(), parse_mode="Markdown")
+    eff_user = update.effective_user
+    reply_markup = None
+    if eff_user is not None and is_admin_id(user_id) and is_admin_id(eff_user.id):
+        reply_markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🛠 پنل مدیریت ربات", callback_data="adm_home")]]
+        )
+
+    await update.message.reply_text(
+        profile_text.strip(),
+        parse_mode="Markdown",
+        reply_markup=reply_markup,
+    )

@@ -2,12 +2,15 @@
 
 
 from telegram import Update
-from telegram.error import RetryAfter
+from telegram.error import Forbidden, RetryAfter
 from telegram.ext import ContextTypes
 from core.database import (
     get_total_users,
     set_vip,
     get_users_batch,
+    count_users_by_filter,
+    mark_users_blocked,
+    count_blocked_users,
     get_total_vip_users,
     reset_user_limits,
     reset_all_user_limits,
@@ -18,8 +21,10 @@ from core.database import (
     add_cloud_storage,
     get_user_cloud_info,
 )
+import json
 import os
 import logging
+import time
 from dotenv import load_dotenv
 import asyncio
 from core.database import get_setting, set_setting
@@ -49,14 +54,24 @@ logger = logging.getLogger(__name__)
 ADMIN_ID = os.getenv("ADMIN_ID")
 
 
+def is_admin_id(user_id) -> bool:
+    """Strictly verify whether user_id matches the configured ADMIN_ID."""
+    raw = ADMIN_ID if ADMIN_ID is not None else os.getenv("ADMIN_ID")
+    admin_id = (str(raw) if raw is not None else "").strip()
+    if not admin_id or user_id is None:
+        return False
+    return str(user_id).strip() == admin_id
+
+
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
-    total_users, vip_users = await asyncio.gather(
+    total_users, vip_users, blocked_users = await asyncio.gather(
         get_total_users(),
         get_total_vip_users(),
+        count_blocked_users(),
     )
     normal_users = total_users - vip_users
 
@@ -64,13 +79,14 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📊 **آمار ربات:**\n\n"
         f"تعداد کل کاربران: $ {total_users} $ نفر\n"
         f"کاربران عادی: $ {normal_users} $ نفر\n"
-        f"کاربران VIP: $ {vip_users} $ نفر"
+        f"کاربران VIP: $ {vip_users} $ نفر\n"
+        f"کاربران بلاک‌شده: $ {blocked_users} $ نفر"
     )
 
 
 async def cmd_setvip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 2:
@@ -96,7 +112,7 @@ async def cmd_setvip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_setexpire(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 2:
@@ -129,7 +145,7 @@ async def cmd_setexpire(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_userinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 1:
@@ -217,18 +233,143 @@ async def cmd_userinfo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(info_text)
 
 
+_BROADCAST_CHECKPOINT_KEY = "broadcast_checkpoint"
+_BROADCAST_BATCH_SIZE = 200
+_BROADCAST_BLOCKED_FLUSH_SIZE = 50
+_BROADCAST_CHECKPOINT_EVERY = 100
+_BROADCAST_MSG_TIMEOUT_SEC = 15.0
+_BROADCAST_MAX_RETRIES = 2
+_BLOCKED_ERROR_MARKERS = (
+    "bot was blocked",
+    "blocked by the user",
+    "user is deactivated",
+    "chat not found",
+    "forbidden",
+    "kicked",
+    "user not found",
+    "can't initiate conversation",
+)
+
 _broadcast_task: asyncio.Task | None = None
 _broadcast_lock = asyncio.Lock()
+_broadcast_state: dict = {
+    "running": False,
+    "target_filter": "all",
+    "total": 0,
+    "processed": 0,
+    "sent": 0,
+    "success": 0,
+    "blocked": 0,
+    "rate_limited": 0,
+    "other_fail": 0,
+    "fail": 0,
+    "current_rps": 0.0,
+    "last_user_id": None,
+}
+
+
+def _get_broadcast_rps() -> float:
+    try:
+        val = float(os.getenv("BROADCAST_RPS", "12"))
+    except ValueError:
+        val = 12.0
+    return max(1.0, min(40.0, val))
+
+
+def _get_broadcast_workers() -> int:
+    try:
+        val = int(os.getenv("BROADCAST_WORKERS", "6"))
+    except ValueError:
+        val = 6
+    return max(2, min(12, val))
+
+
+def _is_blocked_error(exc: Exception) -> bool:
+    if isinstance(exc, Forbidden):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _BLOCKED_ERROR_MARKERS)
+
+
+class _AdaptiveRateLimiter:
+    """Global token-spacing rate limiter with shared RetryAfter cooldown."""
+
+    def __init__(self, target_rps: float, min_rps: float = 2.0):
+        self.target_rps = max(min_rps, float(target_rps))
+        self.min_rps = min(min_rps, self.target_rps)
+        self.current_rps = self.target_rps
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+        self._pause_until = 0.0
+        self._ok_streak = 0
+
+    async def acquire(self) -> None:
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                wait_until = max(self._next_allowed, self._pause_until)
+                if now >= wait_until:
+                    self._next_allowed = now + (1.0 / max(self.min_rps, self.current_rps))
+                    return
+                delay = wait_until - now
+            await asyncio.sleep(min(delay, 5.0))
+
+    async def on_rate_limit(self, retry_after: float) -> None:
+        cooldown = max(1.0, float(retry_after)) + 0.5
+        async with self._lock:
+            now = time.monotonic()
+            self._pause_until = max(self._pause_until, now + cooldown)
+            self._next_allowed = max(self._next_allowed, self._pause_until)
+            self.current_rps = max(self.min_rps, self.current_rps * 0.5)
+            self._ok_streak = 0
+
+    async def on_success(self) -> None:
+        async with self._lock:
+            self._ok_streak += 1
+            if self._ok_streak >= 80 and self.current_rps < self.target_rps:
+                self.current_rps = min(self.target_rps, self.current_rps * 1.1)
+                self._ok_streak = 0
 
 
 def is_broadcast_running() -> bool:
     return _broadcast_task is not None and not _broadcast_task.done()
 
 
+def get_broadcast_status() -> dict:
+    return dict(_broadcast_state, running=is_broadcast_running())
+
+
+async def get_broadcast_checkpoint() -> dict | None:
+    raw = await get_setting(_BROADCAST_CHECKPOINT_KEY, "")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not data.get("message_text"):
+            return None
+        return data
+    except (ValueError, TypeError):
+        return None
+
+
+async def _save_broadcast_checkpoint(payload: dict) -> None:
+    try:
+        await set_setting(_BROADCAST_CHECKPOINT_KEY, json.dumps(payload, ensure_ascii=False))
+    except Exception as exc:
+        logger.warning("Failed to save broadcast checkpoint: %s", exc)
+
+
+async def clear_broadcast_checkpoint() -> None:
+    try:
+        await set_setting(_BROADCAST_CHECKPOINT_KEY, "")
+    except Exception as exc:
+        logger.warning("Failed to clear broadcast checkpoint: %s", exc)
+
+
 async def stop_broadcast():
     global _broadcast_task
     if _broadcast_task is not None and not _broadcast_task.done():
-        logger.info("Cancelling ongoing admin broadcast on shutdown...")
+        logger.info("Cancelling ongoing admin broadcast...")
         _broadcast_task.cancel()
         try:
             await _broadcast_task
@@ -237,81 +378,217 @@ async def stop_broadcast():
         except Exception as e:
             logger.warning("Error awaiting broadcast cancellation: %s", e)
     _broadcast_task = None
+    _broadcast_state["running"] = False
 
 
-async def _send_broadcast_one(bot, user_id: str, message_text: str, sem: asyncio.Semaphore) -> bool:
-    retry_wait: float | None = None
-    async with sem:
-        try:
-            await bot.send_message(chat_id=user_id, text=message_text)
-            return True
-        except RetryAfter as exc:
-            retry_wait = max(1.0, float(exc.retry_after)) + 0.5
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug("Broadcast send error for user %s: %s", user_id, e)
-            return False
-
-    if retry_wait is not None:
-        logger.warning("Broadcast RetryAfter %ss for user %s", retry_wait, user_id)
-        await asyncio.sleep(retry_wait)
-        async with sem:
-            try:
-                await bot.send_message(chat_id=user_id, text=message_text)
-                return True
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.debug("Broadcast retry failed for user %s: %s", user_id, e)
-                return False
-    return False
-
-
-async def _run_broadcast_job(bot, admin_chat_id: str, message_text: str, total_users: int):
-    success = 0
-    fail = 0
-    processed = 0
-    batch_size = 50
-    mini_batch_size = 10
-    last_user_id: str | None = None
-    sem = asyncio.Semaphore(mini_batch_size)
-
-    logger.info("Admin broadcast started for %s users", total_users)
-
+async def _flush_blocked_buffer(blocked_buffer: list[str]) -> None:
+    if not blocked_buffer:
+        return
+    to_mark = blocked_buffer[:]
+    blocked_buffer.clear()
     try:
+        await mark_users_blocked(to_mark)
+    except Exception as exc:
+        logger.warning("Failed to bulk-mark %d blocked users: %s", len(to_mark), exc)
+
+
+async def _run_broadcast_job(
+    bot,
+    admin_chat_id: str,
+    message_text: str,
+    total_users: int,
+    target_filter: str = "all",
+    resume_checkpoint: dict | None = None,
+):
+    sent = int(resume_checkpoint.get("sent", 0)) if resume_checkpoint else 0
+    blocked = int(resume_checkpoint.get("blocked", 0)) if resume_checkpoint else 0
+    rate_limited = int(resume_checkpoint.get("rate_limited", 0)) if resume_checkpoint else 0
+    other_fail = int(resume_checkpoint.get("other_fail", 0)) if resume_checkpoint else 0
+    processed = int(resume_checkpoint.get("processed", 0)) if resume_checkpoint else 0
+    cursor = resume_checkpoint.get("last_user_id") if resume_checkpoint else None
+    last_safe_cursor = cursor
+
+    filter_labels = {"all": "همه کاربران", "vip": "کاربران VIP", "free": "کاربران عادی"}
+    filter_label = filter_labels.get(target_filter, "همه کاربران")
+
+    target_rps = _get_broadcast_rps()
+    num_workers = _get_broadcast_workers()
+    limiter = _AdaptiveRateLimiter(target_rps=target_rps)
+    # Unbounded queue prevents deadlock on worker requeue; producer enforces soft backpressure.
+    queue: asyncio.Queue[tuple[str, int] | None] = asyncio.Queue()
+    blocked_buffer: list[str] = []
+    in_flight: set[str] = set()
+    completed_since_cp = 0
+    producer_done = False
+    last_fetched_uid: str | None = cursor
+    done_cursor_lock = asyncio.Lock()
+    sent_order_done: set[str] = set()
+    fetched_order: list[str] = []
+
+    def _sync_state() -> None:
+        _broadcast_state.update(
+            {
+                "running": True,
+                "target_filter": target_filter,
+                "total": total_users,
+                "processed": processed,
+                "sent": sent,
+                "success": sent,
+                "blocked": blocked,
+                "rate_limited": rate_limited,
+                "other_fail": other_fail,
+                "fail": blocked + other_fail,
+                "current_rps": round(limiter.current_rps, 1),
+                "last_user_id": last_safe_cursor,
+            }
+        )
+
+    def _build_checkpoint() -> dict:
+        return {
+            "target_filter": target_filter,
+            "message_text": message_text,
+            "last_user_id": last_safe_cursor,
+            "total": total_users,
+            "processed": processed,
+            "sent": sent,
+            "blocked": blocked,
+            "rate_limited": rate_limited,
+            "other_fail": other_fail,
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    def _advance_safe_cursor_locked() -> None:
+        nonlocal last_safe_cursor
+        # Advance cursor monotonically only through contiguous completed user IDs.
+        idx = 0
+        while idx < len(fetched_order) and fetched_order[idx] in sent_order_done:
+            last_safe_cursor = fetched_order[idx]
+            sent_order_done.discard(fetched_order[idx])
+            idx += 1
+        if idx > 0:
+            del fetched_order[:idx]
+
+    _sync_state()
+    await _save_broadcast_checkpoint(_build_checkpoint())
+
+    async def _producer() -> None:
+        nonlocal last_fetched_uid, producer_done
+        fetch_cursor = cursor
         while True:
-            users_batch = await get_users_batch(after_user_id=last_user_id, limit=batch_size)
+            users_batch = await get_users_batch(
+                after_user_id=fetch_cursor,
+                limit=_BROADCAST_BATCH_SIZE,
+                target_filter=target_filter,
+                exclude_blocked=True,
+            )
             if not users_batch:
                 break
+            fetch_cursor = users_batch[-1]
+            last_fetched_uid = fetch_cursor
+            async with done_cursor_lock:
+                fetched_order.extend(users_batch)
+            for uid in users_batch:
+                while queue.qsize() >= _BROADCAST_BATCH_SIZE * 2:
+                    await asyncio.sleep(0.05)
+                queue.put_nowait((uid, 0))
+        producer_done = True
 
-            last_user_id = users_batch[-1]
-            results = await asyncio.gather(
-                *(_send_broadcast_one(bot, uid, message_text, sem) for uid in users_batch),
-                return_exceptions=True,
-            )
-            for res in results:
-                if isinstance(res, asyncio.CancelledError):
-                    raise res
-                processed += 1
-                if res is True:
-                    success += 1
+    async def _worker() -> None:
+        nonlocal sent, blocked, rate_limited, other_fail, processed, completed_since_cp
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                return
+
+            uid, attempt = item
+            in_flight.add(uid)
+            requeue = False
+            try:
+                await limiter.acquire()
+                await asyncio.wait_for(
+                    bot.send_message(chat_id=uid, text=message_text),
+                    timeout=_BROADCAST_MSG_TIMEOUT_SEC,
+                )
+                sent += 1
+                await limiter.on_success()
+            except RetryAfter as exc:
+                rate_limited += 1
+                retry_wait = max(1.0, float(exc.retry_after))
+                logger.warning("Broadcast RetryAfter %ss (global cooldown)", retry_wait)
+                await limiter.on_rate_limit(retry_wait)
+                if attempt < _BROADCAST_MAX_RETRIES:
+                    requeue = True
                 else:
-                    fail += 1
+                    other_fail += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if _is_blocked_error(exc):
+                    blocked += 1
+                    blocked_buffer.append(uid)
+                    if len(blocked_buffer) >= _BROADCAST_BLOCKED_FLUSH_SIZE:
+                        await _flush_blocked_buffer(blocked_buffer)
+                else:
+                    other_fail += 1
+                    logger.debug("Broadcast send error for %s: %s", uid, exc)
+            finally:
+                in_flight.discard(uid)
+                if requeue:
+                    queue.put_nowait((uid, attempt + 1))
+                queue.task_done()
 
-            # Gentle pacing across batch so a single RetryAfter chat never stalls others
-            await asyncio.sleep(0.4 * max(1, len(users_batch) // mini_batch_size))
+            if requeue:
+                continue
 
-            if processed % 200 == 0 or processed == total_users:
-                logger.info("Broadcast progress: %d/%d (ok=%d, fail=%d)", processed, total_users, success, fail)
+            processed += 1
+            completed_since_cp += 1
+            async with done_cursor_lock:
+                sent_order_done.add(uid)
+                _advance_safe_cursor_locked()
+            _sync_state()
 
-        # Notify admin of completion
+            if completed_since_cp >= _BROADCAST_CHECKPOINT_EVERY:
+                completed_since_cp = 0
+                await _save_broadcast_checkpoint(_build_checkpoint())
+
+    logger.info(
+        "Admin broadcast (%s) started: total=%s, rps=%.1f, workers=%d, resumed=%s",
+        target_filter,
+        total_users,
+        target_rps,
+        num_workers,
+        bool(resume_checkpoint),
+    )
+
+    worker_tasks: list[asyncio.Task] = []
+    producer_task: asyncio.Task | None = None
+    finished_cleanly = False
+
+    try:
+        producer_task = asyncio.create_task(_producer(), name="bcast_producer")
+        worker_tasks = [
+            asyncio.create_task(_worker(), name=f"bcast_worker_{i}")
+            for i in range(num_workers)
+        ]
+        await producer_task
+        await queue.join()
+        for _ in range(num_workers):
+            queue.put_nowait(None)
+        await asyncio.gather(*worker_tasks)
+        await _flush_blocked_buffer(blocked_buffer)
+        await clear_broadcast_checkpoint()
+        finished_cleanly = True
+
         summary_text = (
             f"✅ ارسال همگانی به پایان رسید!\n\n"
-            f"👥 کل مخاطبان: {total_users}\n"
-            f"📨 پردازش شده: {processed}\n"
-            f"✅ موفق: {success}\n"
-            f"❌ ناموفق: {fail}"
+            f"🎯 مخاطبان: {filter_label}\n"
+            f"👥 کل مخاطبان هدف: {total_users:,}\n"
+            f"📨 پردازش شده: {processed:,}\n"
+            f"✅ ارسال موفق: {sent:,}\n"
+            f"🚫 بلاک‌شده / دیلیت‌اکانت: {blocked:,}\n"
+            f"⏳ رخداد محدودیت سرعت (429): {rate_limited:,}\n"
+            f"❌ سایر خطاها: {other_fail:,}"
         )
         try:
             await bot.send_message(chat_id=admin_chat_id, text=summary_text)
@@ -319,30 +596,135 @@ async def _run_broadcast_job(bot, admin_chat_id: str, message_text: str, total_u
             pass
 
     except asyncio.CancelledError:
-        logger.info("Broadcast task cancelled: processed=%d, success=%d, fail=%d", processed, success, fail)
+        for t in worker_tasks:
+            t.cancel()
+        if producer_task and not producer_task.done():
+            producer_task.cancel()
+        await asyncio.gather(
+            *(t for t in ([producer_task] + worker_tasks) if t is not None),
+            return_exceptions=True,
+        )
+        await _flush_blocked_buffer(blocked_buffer)
+        _sync_state()
+        await _save_broadcast_checkpoint(_build_checkpoint())
+        logger.info(
+            "Broadcast paused/cancelled: processed=%d, sent=%d, blocked=%d, other_fail=%d",
+            processed,
+            sent,
+            blocked,
+            other_fail,
+        )
         try:
             await bot.send_message(
                 chat_id=admin_chat_id,
-                text=f"⚠️ ارسال همگانی متوقف شد.\nپردازش شده: {processed} (موفق: {success}، ناموفق: {fail})",
+                text=(
+                    f"⚠️ ارسال همگانی متوقف شد (چک‌پوینت ذخیره شد).\n"
+                    f"📨 پردازش شده: {processed:,} / {total_users:,}\n"
+                    f"✅ موفق: {sent:,} | 🚫 بلاک: {blocked:,} | ❌ سایر: {other_fail:,}\n\n"
+                    "می‌توانید از پنل مدیریت → پیام همگانی، ادامه ارسال را بزنید."
+                ),
             )
         except Exception:
             pass
         raise
     except Exception as e:
+        for t in worker_tasks:
+            t.cancel()
+        if producer_task and not producer_task.done():
+            producer_task.cancel()
+        await asyncio.gather(
+            *(t for t in ([producer_task] + worker_tasks) if t is not None),
+            return_exceptions=True,
+        )
+        await _flush_blocked_buffer(blocked_buffer)
+        _sync_state()
+        await _save_broadcast_checkpoint(_build_checkpoint())
         logger.exception("Unexpected error in broadcast task: %s", e)
         try:
             await bot.send_message(
                 chat_id=admin_chat_id,
-                text=f"❌ خطای غیرمنتظره در ارسال همگانی: {e}",
+                text=f"❌ خطا در ارسال همگانی (چک‌پوینت ذخیره شد): {e}",
             )
         except Exception:
             pass
+    finally:
+        _broadcast_state["running"] = False
+        if finished_cleanly:
+            _broadcast_state["last_user_id"] = None
+
+
+async def start_broadcast_job(
+    bot,
+    admin_chat_id: str,
+    message_text: str,
+    target_filter: str = "all",
+) -> tuple[bool, str, int]:
+    """Start a background broadcast job safely under lock."""
+    global _broadcast_task
+    flt = (target_filter or "all").lower()
+    if flt not in ("all", "vip", "free"):
+        flt = "all"
+
+    async with _broadcast_lock:
+        if is_broadcast_running():
+            return (
+                False,
+                "⚠️ یک ارسال همگانی در حال حاضر در حال اجرا است. لطفاً تا اتمام یا توقف آن منتظر بمانید.",
+                0,
+            )
+
+        total_users = await count_users_by_filter(flt, exclude_blocked=True)
+        if total_users == 0:
+            return False, "❌ هیچ کاربر قابل ارسالی در این گروه یافت نشد.", 0
+
+        _broadcast_task = track_task(
+            _run_broadcast_job(
+                bot=bot,
+                admin_chat_id=admin_chat_id,
+                message_text=message_text,
+                total_users=total_users,
+                target_filter=flt,
+                resume_checkpoint=None,
+            ),
+            name="admin_broadcast",
+        )
+        return True, "", total_users
+
+
+async def resume_broadcast_job(bot, admin_chat_id: str) -> tuple[bool, str, int]:
+    """Resume the last paused/interrupted broadcast from its saved DB checkpoint."""
+    global _broadcast_task
+    async with _broadcast_lock:
+        if is_broadcast_running():
+            return False, "⚠️ یک ارسال همگانی در حال حاضر در حال اجرا است.", 0
+
+        cp = await get_broadcast_checkpoint()
+        if not cp:
+            return False, "❌ چک‌پوینت ذخیره‌شده‌ای برای ادامه یافت نشد.", 0
+
+        flt = str(cp.get("target_filter") or "all").lower()
+        if flt not in ("all", "vip", "free"):
+            flt = "all"
+        total_users = int(cp.get("total") or 0) or await count_users_by_filter(flt, exclude_blocked=True)
+
+        _broadcast_task = track_task(
+            _run_broadcast_job(
+                bot=bot,
+                admin_chat_id=admin_chat_id,
+                message_text=str(cp["message_text"]),
+                total_users=total_users,
+                target_filter=flt,
+                resume_checkpoint=cp,
+            ),
+            name="admin_broadcast",
+        )
+        remaining = max(0, total_users - int(cp.get("processed", 0)))
+        return True, "", remaining
 
 
 async def cmd_messageuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global _broadcast_task
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     text = update.message.text
@@ -354,37 +736,24 @@ async def cmd_messageuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     message_text = parts[1]
+    ok, err, total_users = await start_broadcast_job(
+        bot=context.bot,
+        admin_chat_id=chat_id,
+        message_text=message_text,
+        target_filter="all",
+    )
+    if not ok:
+        await update.message.reply_text(err)
+        return
 
-    async with _broadcast_lock:
-        if is_broadcast_running():
-            await update.message.reply_text(
-                "⚠️ یک ارسال همگانی در حال حاضر در حال اجرا است. لطفاً تا اتمام آن منتظر بمانید."
-            )
-            return
-
-        total_users = await get_total_users()
-        if total_users == 0:
-            await update.message.reply_text("❌ هیچ کاربری در دیتابیس یافت نشد.")
-            return
-
-        await update.message.reply_text(
-            f"⏳ ارسال همگانی در پس‌زمینه آغاز شد.\nتعداد کل کاربران: {total_users}\nگزارش پایان ارسال برای شما ارسال خواهد شد."
-        )
-
-        _broadcast_task = track_task(
-            _run_broadcast_job(
-                bot=context.bot,
-                admin_chat_id=chat_id,
-                message_text=message_text,
-                total_users=total_users,
-            ),
-            name="admin_broadcast",
-        )
+    await update.message.reply_text(
+        f"⏳ ارسال همگانی در پس‌زمینه آغاز شد.\nتعداد کل کاربران: {total_users}\nگزارش پایان ارسال برای شما ارسال خواهد شد."
+    )
 
 
 async def cmd_reset_limits(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     await reset_all_user_limits()
@@ -394,7 +763,7 @@ async def cmd_reset_limits(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_toggle_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     # دریافت وضعیت فعلی
@@ -410,7 +779,7 @@ async def cmd_toggle_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 1:
@@ -430,7 +799,7 @@ async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_addvip_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 1:
@@ -456,7 +825,7 @@ async def cmd_addvip_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_clean_yt_cache(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     mode = (context.args[0] if context.args else "unknown").lower()
@@ -516,10 +885,28 @@ async def _run_fix_yt_cache_job(bot, admin_chat_id: str, limit: int) -> None:
             pass
 
 
-async def cmd_fix_yt_cache(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def is_yt_fix_running() -> bool:
+    return _yt_fix_task is not None and not _yt_fix_task.done()
+
+
+async def start_fix_yt_cache_job(bot, admin_chat_id: str, limit: int = 500) -> tuple[bool, str, int]:
+    """Start the background YouTube cache metadata backfill job safely under lock."""
     global _yt_fix_task
+    async with _yt_fix_lock:
+        if is_yt_fix_running():
+            return False, "⚠️ یک عملیات بروزرسانی کش یوتیوب در حال اجراست.", 0
+
+        pending = await count_cache_needing_metadata()
+        _yt_fix_task = track_task(
+            _run_fix_yt_cache_job(bot, admin_chat_id, limit),
+            name="admin_fix_yt_cache",
+        )
+        return True, "", pending
+
+
+async def cmd_fix_yt_cache(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     limit = 500
@@ -533,25 +920,20 @@ async def cmd_fix_yt_cache(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("❌ limit باید عدد باشد. مثال: `/fixytcache 1000`")
             return
 
-    async with _yt_fix_lock:
-        if _yt_fix_task is not None and not _yt_fix_task.done():
-            await update.message.reply_text("⚠️ یک عملیات بروزرسانی کش یوتیوب در حال اجراست.")
-            return
+    ok, err, pending = await start_fix_yt_cache_job(context.bot, chat_id, limit)
+    if not ok:
+        await update.message.reply_text(err)
+        return
 
-        pending = await count_cache_needing_metadata()
-        await update.message.reply_text(
-            f"⏳ بروزرسانی نام کانال و عنوان ویدیوها در پس‌زمینه آغاز شد...\n"
-            f"در صف: **{pending}** — حداکثر **{limit}** مورد در این اجرا."
-        )
-        _yt_fix_task = track_task(
-            _run_fix_yt_cache_job(context.bot, chat_id, limit),
-            name="admin_fix_yt_cache",
-        )
+    await update.message.reply_text(
+        f"⏳ بروزرسانی نام کانال و عنوان ویدیوها در پس‌زمینه آغاز شد...\n"
+        f"در صف: **{pending}** — حداکثر **{limit}** مورد در این اجرا."
+    )
 
 
 async def cmd_addcloud(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     if len(context.args) < 2:
@@ -593,7 +975,7 @@ async def cmd_addcloud(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_give_5gb_vips(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     await update.message.reply_text(
@@ -611,7 +993,7 @@ async def cmd_give_5gb_vips(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_channel_blacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     args = context.args or []
@@ -657,7 +1039,7 @@ async def cmd_channel_blacklist(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def cmd_blockword(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     args = context.args or []
@@ -702,7 +1084,7 @@ async def cmd_blockword(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_monitor_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
-    if chat_id != ADMIN_ID:
+    if not is_admin_id(chat_id):
         return
 
     from services.hourly_monitoring import send_hourly_monitoring_report

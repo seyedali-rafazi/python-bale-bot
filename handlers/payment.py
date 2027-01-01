@@ -3,6 +3,7 @@
 from telegram import Update, LabeledPrice, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import ContextTypes
 from core.database import add_vip_time, add_transaction, add_cloud_storage, log_upload_success
+from core.limits import get_limit
 from handlers.utils import safe_answer_query
 from dotenv import load_dotenv
 import os
@@ -22,7 +23,7 @@ CLOUD_PRICES = {
 
 
 async def btn_buy_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # متن موافقت‌نامه
+    # متن موافقت‌نامه (خوانده‌شده از core/limits.py تا همیشه به‌روز باشد)
     tos_text = f"""
 📋 **قوانین و مقررات خرید اشتراک ویژه (VIP)**
 
@@ -30,11 +31,20 @@ async def btn_buy_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 🚀 **صف دانلود جداگانه و اختصاصی** (بدون معطلی)
 ☁️ **قابلیت آپلود مستقیم در سرور ابری** (نیاز به تهیه جداگانه حجم ابری)
 📈 **افزایش چشمگیر محدودیت‌های روزانه** به شرح زیر:
-🎥 یوتیوب: $20$ درخواست در روز
-🔍 اکسپلور تیک‌تاک: $10$ درخواست در روز
-📥 دانلود از تیک‌تاک: $10$ درخواست در روز
-📌 پینترست: $30$ درخواست در روز
-🎧 موسیقی: $20$ درخواست در روز
+• 📺 یوتیوب: {get_limit("youtube_download", 1)} دانلود در روز
+• 📚 کش مشترک یوتیوب: {get_limit("yt_archive", 1)} دریافت در روز
+• 📸 اینستاگرام: {get_limit("instagram_usage", 1)} درخواست در روز
+• 🎵 تیک‌تاک: {get_limit("tiktok_download", 1)} دانلود در روز
+• 𝕏 توییتر / X: {get_limit("twitter_usage", 1)} درخواست در روز
+• 🟠 ردیت: {get_limit("reddit_usage", 1)} درخواست در روز
+• 🎧 ساندکلاد: {get_limit("soundcloud_usage", 1)} درخواست در روز
+• 📌 پینترست: {get_limit("pinterest_search", 1)} جستجو در روز
+• 🎶 موسیقی: {get_limit("music_download", 1)} دانلود در روز
+• ✈️ تلگرام: {get_limit("telegram_download", 1)} دریافت در روز
+• 🐙 گیت‌هاب: {get_limit("github_download", 1)} دانلود در روز
+• 🗂 کاگل: {get_limit("kaggle_download", 1)} دانلود در روز
+• 🔍 جستجوی وب: {get_limit("web_search", 1)} درخواست در روز
+• 🤖 هوش مصنوعی (متنی): {get_limit("ai_chat", 1)} پرسش در روز
 
 ⚠️ **لطفاً پیش از پرداخت به نکات زیر توجه فرمایید:**
 ۱. مبالغ تعیین‌شده صرفاً جهت تأمین هزینه‌های نگهداری سرورها می‌باشد؛ لذا **وجه پرداختی به هیچ عنوان قابل استرداد (بازگشت) نیست**.
@@ -193,7 +203,7 @@ async def successful_payment_callback(
             f"کد پیگیری شما: <code>{provider_charge_id}</code>\n"
             f"شناسه شما: <code>{chat_id}</code>\n"
             "لطفاً این پیام را برای پشتیبانی ارسال کنید.\n"
-            "@digiacahr_admin"
+            "@digiachar_admin"
         )
         await update.message.reply_text(text=error_text, parse_mode="HTML")
 

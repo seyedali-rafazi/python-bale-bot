@@ -18,10 +18,14 @@ async def add_user(user_id, username):
         """
         INSERT INTO users (
             user_id, username, is_vip, join_date,
-            yt_count, yt_date, pinterest_count, pinterest_date
+            yt_count, yt_date, pinterest_count, pinterest_date,
+            is_blocked, blocked_at
         )
-        VALUES ($1, $2, 0, $3, 0, $4, 0, $4)
-        ON CONFLICT (user_id) DO NOTHING
+        VALUES ($1, $2, 0, $3, 0, $4, 0, $4, 0, NULL)
+        ON CONFLICT (user_id) DO UPDATE SET
+            is_blocked = 0,
+            blocked_at = NULL
+        WHERE users.is_blocked = 1
         """,
         uid,
         username,
@@ -79,23 +83,233 @@ async def get_all_users() -> list[str]:
     return [row["user_id"] for row in rows]
 
 
+async def mark_users_blocked(user_ids: list[str]) -> int:
+    """Bulk-mark users as having blocked the bot or been deactivated."""
+    cleaned = [str(uid) for uid in user_ids if uid is not None and str(uid).strip()]
+    if not cleaned:
+        return 0
+    now_str = get_tehran_now_full()
+    pool = await get_db()
+    updated = await pool.fetchval(
+        """
+        WITH upd AS (
+            UPDATE users
+            SET is_blocked = 1, blocked_at = $2
+            WHERE user_id = ANY($1::text[])
+              AND COALESCE(is_blocked, 0) = 0
+            RETURNING 1
+        )
+        SELECT COUNT(*) FROM upd
+        """,
+        cleaned,
+        now_str,
+    )
+    return int(updated or 0)
+
+
+async def count_blocked_users() -> int:
+    """Return total number of users currently marked as blocked."""
+    pool = await get_db()
+    return int(
+        await pool.fetchval("SELECT COUNT(*) FROM users WHERE COALESCE(is_blocked, 0) = 1")
+        or 0
+    )
+
+
 async def get_users_batch(
-    after_user_id: str | None = None, limit: int = 100
+    after_user_id: str | None = None,
+    limit: int = 200,
+    target_filter: str = "all",
+    exclude_blocked: bool = True,
 ) -> list[str]:
     """Fetch user IDs in indexed batches using keyset pagination."""
     pool = await get_db()
-    if after_user_id is None:
-        rows = await pool.fetch(
-            "SELECT user_id FROM users ORDER BY user_id ASC LIMIT $1",
-            limit,
+    flt = (target_filter or "all").lower()
+    now_str = datetime.now().isoformat()
+    blocked_clause = "AND COALESCE(is_blocked, 0) = 0" if exclude_blocked else ""
+    blocked_where = "WHERE COALESCE(is_blocked, 0) = 0" if exclude_blocked else ""
+
+    if flt == "vip":
+        if after_user_id is None:
+            rows = await pool.fetch(
+                f"""
+                SELECT user_id FROM users
+                WHERE is_vip = 1 AND (vip_expire_date IS NULL OR vip_expire_date > $1)
+                  {blocked_clause}
+                ORDER BY user_id ASC LIMIT $2
+                """,
+                now_str,
+                limit,
+            )
+        else:
+            rows = await pool.fetch(
+                f"""
+                SELECT user_id FROM users
+                WHERE user_id > $1
+                  AND is_vip = 1 AND (vip_expire_date IS NULL OR vip_expire_date > $2)
+                  {blocked_clause}
+                ORDER BY user_id ASC LIMIT $3
+                """,
+                str(after_user_id),
+                now_str,
+                limit,
+            )
+    elif flt == "free":
+        if after_user_id is None:
+            rows = await pool.fetch(
+                f"""
+                SELECT user_id FROM users
+                WHERE (
+                    COALESCE(is_vip, 0) = 0
+                    OR (vip_expire_date IS NOT NULL AND vip_expire_date <= $1)
+                )
+                  {blocked_clause}
+                ORDER BY user_id ASC LIMIT $2
+                """,
+                now_str,
+                limit,
+            )
+        else:
+            rows = await pool.fetch(
+                f"""
+                SELECT user_id FROM users
+                WHERE user_id > $1
+                  AND (
+                      COALESCE(is_vip, 0) = 0
+                      OR (vip_expire_date IS NOT NULL AND vip_expire_date <= $2)
+                  )
+                  {blocked_clause}
+                ORDER BY user_id ASC LIMIT $3
+                """,
+                str(after_user_id),
+                now_str,
+                limit,
+            )
+    else:
+        if after_user_id is None:
+            rows = await pool.fetch(
+                f"SELECT user_id FROM users {blocked_where} ORDER BY user_id ASC LIMIT $1",
+                limit,
+            )
+        else:
+            rows = await pool.fetch(
+                f"SELECT user_id FROM users WHERE user_id > $1 {blocked_clause} ORDER BY user_id ASC LIMIT $2",
+                str(after_user_id),
+                limit,
+            )
+    return [str(row["user_id"]) for row in rows]
+
+
+async def count_users_by_filter(
+    target_filter: str = "all",
+    exclude_blocked: bool = True,
+) -> int:
+    """Count users matching broadcast filter ('all', 'vip', 'free')."""
+    pool = await get_db()
+    flt = (target_filter or "all").lower()
+    now_str = datetime.now().isoformat()
+    blocked_clause = "AND COALESCE(is_blocked, 0) = 0" if exclude_blocked else ""
+    blocked_where = "WHERE COALESCE(is_blocked, 0) = 0" if exclude_blocked else ""
+    if flt == "vip":
+        val = await pool.fetchval(
+            f"""
+            SELECT COUNT(*) FROM users
+            WHERE is_vip = 1 AND (vip_expire_date IS NULL OR vip_expire_date > $1)
+              {blocked_clause}
+            """,
+            now_str,
+        )
+    elif flt == "free":
+        val = await pool.fetchval(
+            f"""
+            SELECT COUNT(*) FROM users
+            WHERE (
+                COALESCE(is_vip, 0) = 0
+                OR (vip_expire_date IS NOT NULL AND vip_expire_date <= $1)
+            )
+              {blocked_clause}
+            """,
+            now_str,
         )
     else:
-        rows = await pool.fetch(
-            "SELECT user_id FROM users WHERE user_id > $1 ORDER BY user_id ASC LIMIT $2",
-            str(after_user_id),
-            limit,
-        )
-    return [str(row["user_id"]) for row in rows]
+        val = await pool.fetchval(f"SELECT COUNT(*) FROM users {blocked_where}")
+    return int(val or 0)
+
+
+async def get_admin_user_detail(user_id) -> dict | None:
+    """Fetch complete user info and usage counters for the admin panel."""
+    uid = str(user_id)
+    today = get_tehran_today()
+    week_key = get_tehran_archive_week_key()
+    pool = await get_db()
+    row = await pool.fetchrow(
+        """
+        SELECT
+            u.user_id, u.username, u.is_vip, u.join_date, u.vip_expire_date,
+            u.yt_count, u.yt_date,
+            u.music_count, u.music_date,
+            u.pinterest_count, u.pinterest_date,
+            u.tt_dl_count, u.tt_dl_date,
+            u.ig_dl_count, u.ig_dl_date,
+            u.twitter_count, u.twitter_date,
+            u.reddit_count, u.reddit_date,
+            u.soundcloud_count, u.soundcloud_date,
+            u.gh_count, u.gh_date,
+            u.tg_count, u.tg_date,
+            u.kaggle_count, u.kaggle_date,
+            u.web_search_dl_count, u.web_search_dl_date,
+            u.ai_chat_count, u.ai_chat_date,
+            u.arc_fetch_count, u.arc_fetch_date,
+            u.cloud_total_mb, u.cloud_used_mb
+        FROM users u
+        WHERE u.user_id = $1
+        """,
+        uid,
+    )
+    if not row:
+        return None
+
+    def _pval(c_col: str, d_col: str, expected: str) -> int:
+        return int(row[c_col] or 0) if row[d_col] == expected else 0
+
+    is_vip_val = int(row["is_vip"] or 0)
+    expire_str = row["vip_expire_date"]
+    active_vip = False
+    if is_vip_val == 1:
+        if not expire_str:
+            active_vip = True
+        else:
+            try:
+                active_vip = datetime.fromisoformat(expire_str) > datetime.now()
+            except ValueError:
+                active_vip = False
+
+    arc_key = today if active_vip else week_key
+    return {
+        "user_id": str(row["user_id"]),
+        "username": row["username"],
+        "is_vip": 1 if active_vip else 0,
+        "join_date": row["join_date"],
+        "vip_expire_date": expire_str,
+        "cloud_total_mb": float(row["cloud_total_mb"] or 0),
+        "cloud_used_mb": float(row["cloud_used_mb"] or 0),
+        "usage": {
+            "youtube": _pval("yt_count", "yt_date", today),
+            "yt_archive": _pval("arc_fetch_count", "arc_fetch_date", arc_key),
+            "music": _pval("music_count", "music_date", today),
+            "pinterest": _pval("pinterest_count", "pinterest_date", today),
+            "tiktok": _pval("tt_dl_count", "tt_dl_date", today),
+            "instagram": _pval("ig_dl_count", "ig_dl_date", today),
+            "twitter": _pval("twitter_count", "twitter_date", today),
+            "reddit": _pval("reddit_count", "reddit_date", today),
+            "soundcloud": _pval("soundcloud_count", "soundcloud_date", today),
+            "github": _pval("gh_count", "gh_date", today),
+            "telegram": _pval("tg_count", "tg_date", today),
+            "kaggle": _pval("kaggle_count", "kaggle_date", today),
+            "web_search": _pval("web_search_dl_count", "web_search_dl_date", today),
+            "ai_chat": _pval("ai_chat_count", "ai_chat_date", today),
+        },
+    }
 
 
 async def reset_user_limits(user_id):
@@ -244,6 +458,10 @@ __all__ = [
     "get_total_users",
     "get_all_users",
     "get_users_batch",
+    "count_users_by_filter",
+    "mark_users_blocked",
+    "count_blocked_users",
+    "get_admin_user_detail",
     "reset_user_limits",
     "reset_all_user_limits",
     "get_web_search_downloads",

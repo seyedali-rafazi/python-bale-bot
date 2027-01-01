@@ -5,16 +5,20 @@ from .connection import get_db, get_pool, close_db
 from .utils import get_tehran_today, get_tehran_now_full, get_tehran_archive_week_key
 from .init_db import init_db
 from .settings import get_setting, set_setting
-from .transactions import add_transaction
+from .transactions import add_transaction, get_revenue_summary
 from .users import (
     add_user,
     set_vip,
     get_user_info,
     get_full_user_info,
+    get_admin_user_detail,
     get_user_profile_summary,
     get_total_users,
     get_all_users,
     get_users_batch,
+    count_users_by_filter,
+    mark_users_blocked,
+    count_blocked_users,
     reset_user_limits,
     reset_all_user_limits,
 )
@@ -24,6 +28,8 @@ from .vip import (
     get_total_vip_users,
     add_vip_time_to_all,
     set_vip_expire_date,
+    revoke_vip,
+    get_vip_users_page,
 )
 from .music import get_music_downloads, increment_music_downloads
 from .youtube import (

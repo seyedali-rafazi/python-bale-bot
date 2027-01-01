@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS users (
     reddit_count INTEGER DEFAULT 0,
     reddit_date TEXT,
     soundcloud_count INTEGER DEFAULT 0,
-    soundcloud_date TEXT
+    soundcloud_date TEXT,
+    is_blocked INTEGER DEFAULT 0,
+    blocked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_vip_expire
     ON users(vip_expire_date)
@@ -49,6 +51,9 @@ CREATE INDEX IF NOT EXISTS idx_users_vip_expire
 CREATE INDEX IF NOT EXISTS idx_users_is_vip_active
     ON users(user_id)
     WHERE is_vip = 1;
+CREATE INDEX IF NOT EXISTS idx_users_is_blocked
+    ON users(user_id)
+    WHERE is_blocked = 1;
 
 -- 2. جدول کش یوتیوب (شناسه عددی id معادل rowid در SQLite است)
 CREATE TABLE IF NOT EXISTS youtube_cache (

@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS users (
     reddit_count INTEGER DEFAULT 0,
     reddit_date TEXT,
     soundcloud_count INTEGER DEFAULT 0,
-    soundcloud_date TEXT
+    soundcloud_date TEXT,
+    is_blocked INTEGER DEFAULT 0,
+    blocked_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_users_vip_expire
     ON users(vip_expire_date)
@@ -58,6 +60,9 @@ CREATE INDEX IF NOT EXISTS idx_users_vip_expire
 CREATE INDEX IF NOT EXISTS idx_users_is_vip_active
     ON users(user_id)
     WHERE is_vip = 1;
+CREATE INDEX IF NOT EXISTS idx_users_is_blocked
+    ON users(user_id)
+    WHERE is_blocked = 1;
 CREATE TABLE IF NOT EXISTS youtube_cache (
     id BIGSERIAL PRIMARY KEY,
     video_id TEXT UNIQUE NOT NULL,
@@ -210,6 +215,11 @@ async def init_db():
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_date TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_count INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_date TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TEXT")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_is_blocked ON users(user_id) WHERE is_blocked = 1"
+        )
         await _ensure_float_cloud_columns(conn)
         await _ensure_trigram_indexes(conn)
         await conn.execute("DROP TABLE IF EXISTS user_youtube_archive")

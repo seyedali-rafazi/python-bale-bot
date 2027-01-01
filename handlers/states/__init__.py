@@ -33,6 +33,7 @@ from .state_twitter import handle_twitter_state
 from .state_reddit import handle_reddit_state
 from .state_soundcloud import handle_soundcloud_state
 from .smart_link import try_handle_smart_link, smart_web_callback
+from handlers.menus.admin_panel import handle_admin_state
 
 _MENU_HINT_COOLDOWN_SEC = 3.0
 _MAX_MENU_HINT_ENTRIES = 5000
@@ -167,6 +168,7 @@ _PREFIX_TEXT_HANDLERS = (
     ("waiting_x", handle_twitter_state),
     ("waiting_rd", handle_reddit_state),
     ("waiting_sc", handle_soundcloud_state),
+    ("waiting_adm_", handle_admin_state),
 )
 
 

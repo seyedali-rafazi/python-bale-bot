@@ -135,3 +135,8 @@ from .soundcloud import (
     btn_sc_search_set_req,
 )
 
+from .admin_panel import (
+    handle_admin_callback,
+    handle_admin_state,
+)
+

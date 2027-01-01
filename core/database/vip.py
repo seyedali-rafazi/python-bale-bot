@@ -174,3 +174,58 @@ async def add_vip_time_to_all(days: int) -> int:
         await cache_delete_many([f"vip_status:{uid}" for uid in updated_user_ids])
 
     return len(updated_user_ids)
+
+
+async def revoke_vip(user_id) -> bool:
+    """Remove VIP status and clear expire date for a user."""
+    uid = str(user_id)
+    pool = await get_db()
+    result = await pool.execute(
+        "UPDATE users SET is_vip = 0, vip_expire_date = NULL WHERE user_id = $1",
+        uid,
+    )
+    from services.cache_service import cache_delete
+
+    await cache_delete(f"vip_status:{uid}")
+    return str(result).endswith(" 1")
+
+
+async def get_vip_users_page(page: int = 1, page_size: int = 8) -> tuple[list[dict], int]:
+    """Return paginated active VIP users sorted by soonest expiration first."""
+    safe_page = max(1, int(page))
+    safe_size = max(1, min(30, int(page_size)))
+    offset = (safe_page - 1) * safe_size
+    now_str = datetime.now().isoformat()
+    pool = await get_db()
+
+    total = int(
+        await pool.fetchval(
+            "SELECT COUNT(*) FROM users WHERE is_vip = 1 AND (vip_expire_date IS NULL OR vip_expire_date > $1)",
+            now_str,
+        )
+        or 0
+    )
+    rows = await pool.fetch(
+        """
+        SELECT user_id, username, vip_expire_date, join_date, cloud_total_mb, cloud_used_mb
+        FROM users
+        WHERE is_vip = 1 AND (vip_expire_date IS NULL OR vip_expire_date > $1)
+        ORDER BY vip_expire_date ASC NULLS LAST, user_id ASC
+        LIMIT $2 OFFSET $3
+        """,
+        now_str,
+        safe_size,
+        offset,
+    )
+    items = [
+        {
+            "user_id": str(r["user_id"]),
+            "username": r["username"],
+            "vip_expire_date": r["vip_expire_date"],
+            "join_date": r["join_date"],
+            "cloud_total_mb": float(r["cloud_total_mb"] or 0),
+            "cloud_used_mb": float(r["cloud_used_mb"] or 0),
+        }
+        for r in rows
+    ]
+    return items, total
