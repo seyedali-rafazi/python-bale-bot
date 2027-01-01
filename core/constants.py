@@ -67,11 +67,10 @@ BTN_MUSIC = "🎵 دانلود موسیقی"
 BTN_MUSIC_TRACK = "🔍 جستجوی آهنگ"
 BTN_MUSIC_ALBUM = "💿 جستجوی آلبوم"
 BTN_MUSIC_ARTIST = "🎤 جستجوی خواننده"
-BTN_MUSIC_PLAYLIST = "🎧 پلی‌لیست‌های اسپاتیفای"
+BTN_MUSIC_LYRICS = "📝 جستجوی آهنگ با متن"
 BTN_MUSIC_IDENTIFY = "🎙 تشخیص آهنگ از صدا/ویدیو"
 
 BTN_MUSIC_SEARCH = "🔍 جستجوی آهنگ (نام/خواننده)"
-BTN_MUSIC_SPOTIFY = "🎧 دانلود از اسپاتیفای (با لینک)"
 
 
 # پینترست
@@ -140,5 +139,11 @@ BTN_SOUNDCLOUD = "🎧 ساندکلاد"
 BTN_SC_LINK = "🔗 دانلود با لینک (آهنگ/پلی‌لیست/آلبوم)"
 BTN_SC_SEARCH_TRACK = "🔍 جستجوی آهنگ و ریمیکس"
 BTN_SC_SEARCH_SET = "💿 جستجوی پلی‌لیست و آلبوم"
+
+# منوی اسپاتیفای / Spotify
+BTN_SPOTIFY = "🟢 اسپاتیفای"
+BTN_SP_LINK = "🔗 دانلود با لینک (آهنگ/آلبوم/پلی‌لیست)"
+BTN_SP_SEARCH_TRACK = "🔍 جستجوی آهنگ در اسپاتیفای"
+BTN_SP_SEARCH_PLAYLIST = "🎧 جستجوی پلی‌لیست در اسپاتیفای"
 
 

@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS users (
     reddit_date TEXT,
     soundcloud_count INTEGER DEFAULT 0,
     soundcloud_date TEXT,
+    spotify_count INTEGER DEFAULT 0,
+    spotify_date TEXT,
     is_blocked INTEGER DEFAULT 0,
     blocked_at TEXT
 );

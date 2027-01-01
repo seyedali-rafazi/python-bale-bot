@@ -69,6 +69,8 @@ from .social import (
     increment_reddit_usage,
     get_soundcloud_usage,
     increment_soundcloud_usage,
+    get_spotify_usage,
+    increment_spotify_usage,
 )
 from .github import get_gh_downloads, increment_gh_downloads
 from .telegram import get_tg_downloads, increment_tg_downloads

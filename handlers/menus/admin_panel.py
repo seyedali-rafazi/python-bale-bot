@@ -81,6 +81,7 @@ _TASK_CATEGORY_LABELS = {
     "twitter": "𝕏 توییتر / X",
     "reddit": "🟠 ردیت",
     "soundcloud": "🎧 ساندکلاد",
+    "spotify": "🟢 اسپاتیفای",
     "github": "🐙 گیت‌هاب",
     "kaggle": "🗂 کاگل",
     "music": "🎶 موسیقی",
@@ -435,8 +436,8 @@ async def _build_user_card(user_id: str) -> tuple[str, InlineKeyboardMarkup | No
         f"• یوتیوب: {u['youtube']} | آرشیو: {u['yt_archive']} | موسیقی: {u['music']}\n"
         f"• اینستا: {u['instagram']} | تیک‌تاک: {u['tiktok']} | پینترست: {u['pinterest']}\n"
         f"• توییتر: {u['twitter']} | ردیت: {u['reddit']} | ساندکلاد: {u['soundcloud']}\n"
-        f"• گیت‌هاب: {u['github']} | تلگرام: {u['telegram']} | کاگل: {u['kaggle']}\n"
-        f"• وب: {u['web_search']} | هوش مصنوعی: {u['ai_chat']}"
+        f"• اسپاتیفای: {u['spotify']} | گیت‌هاب: {u['github']} | تلگرام: {u['telegram']}\n"
+        f"• کاگل: {u['kaggle']} | وب: {u['web_search']} | هوش مصنوعی: {u['ai_chat']}"
     )
 
     rows: list[list[InlineKeyboardButton]] = [

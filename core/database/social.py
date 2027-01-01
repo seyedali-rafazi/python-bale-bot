@@ -87,3 +87,24 @@ async def increment_soundcloud_usage(user_id) -> int:
         monitor_section="soundcloud",
         cache_service="soundcloud",
     )
+
+
+async def get_spotify_usage(user_id) -> int:
+    return await get_period_usage(
+        user_id,
+        "spotify_count",
+        "spotify_date",
+        get_tehran_today(),
+        cache_service="spotify",
+    )
+
+
+async def increment_spotify_usage(user_id) -> int:
+    return await increment_period_usage(
+        user_id,
+        "spotify_count",
+        "spotify_date",
+        get_tehran_today(),
+        monitor_section="spotify",
+        cache_service="spotify",
+    )

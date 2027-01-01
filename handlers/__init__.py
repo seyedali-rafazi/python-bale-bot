@@ -56,7 +56,7 @@ from .menus import (
     btn_music_track_req,
     btn_music_album_req,
     btn_music_artist_req,
-    btn_music_playlist_req,
+    btn_music_lyrics_req,
     btn_music_identify_req,
     btn_pinterest_req,
     btn_tiktok_req,
@@ -95,6 +95,10 @@ from .menus import (
     btn_sc_link_req,
     btn_sc_search_track_req,
     btn_sc_search_set_req,
+    btn_spotify_req,
+    btn_sp_link_req,
+    btn_sp_search_track_req,
+    btn_sp_search_playlist_req,
     handle_admin_callback,
 )
 from .states import (
@@ -146,6 +150,7 @@ from handlers.states.state_software import software_callback_handler
 from handlers.states.state_twitter import handle_twitter_callback
 from handlers.states.state_reddit import handle_reddit_callback
 from handlers.states.state_soundcloud import handle_soundcloud_callback
+from handlers.states.state_spotify import handle_spotify_callback
 
 from .menus.cloud import (
     btn_buy_cloud_menu,
@@ -226,7 +231,7 @@ def register_all_handlers(application):
         BTN_MUSIC_TRACK: btn_music_track_req,
         BTN_MUSIC_ALBUM: btn_music_album_req,
         BTN_MUSIC_ARTIST: btn_music_artist_req,
-        BTN_MUSIC_PLAYLIST: btn_music_playlist_req,
+        BTN_MUSIC_LYRICS: btn_music_lyrics_req,
         BTN_MUSIC_IDENTIFY: btn_music_identify_req,
         BTN_BUY_VIP: btn_buy_vip,
         BTN_PINTEREST: btn_pinterest_req,
@@ -266,6 +271,10 @@ def register_all_handlers(application):
         BTN_SC_LINK: btn_sc_link_req,
         BTN_SC_SEARCH_TRACK: btn_sc_search_track_req,
         BTN_SC_SEARCH_SET: btn_sc_search_set_req,
+        BTN_SPOTIFY: btn_spotify_req,
+        BTN_SP_LINK: btn_sp_link_req,
+        BTN_SP_SEARCH_TRACK: btn_sp_search_track_req,
+        BTN_SP_SEARCH_PLAYLIST: btn_sp_search_playlist_req,
         BTN_SUPPORT: btn_support_req,
         BTN_PROFILE: btn_profile_req,
         BTN_CLOUD_STORAGE: btn_cloud_storage_menu,
@@ -361,7 +370,7 @@ def register_all_handlers(application):
     application.add_handler(
         CallbackQueryHandler(
             handle_music_callback,
-            pattern=r"^(album_|playlist_|artist_|toptracks_|dltrack_)",
+            pattern=r"^(album_|artist_|toptracks_|dltrack_|lyricdl_)",
         )
     )
     application.add_handler(
@@ -404,6 +413,12 @@ def register_all_handlers(application):
         CallbackQueryHandler(
             handle_soundcloud_callback,
             pattern=r"^sc_(dl|cov|yt|spg|sflt|set|setpg|setzip|setzdest|sspg|ssflt)_",
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_spotify_callback,
+            pattern=r"^sp_(dl|cov|stpg|sppg|pl|plpg|plzip|plzdest)_",
         )
     )
     application.add_handler(

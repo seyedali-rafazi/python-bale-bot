@@ -27,6 +27,7 @@ from .state_tiktok import start_tiktok_link_download
 from .state_twitter import run_twitter_thread_reader, run_twitter_user_tweets
 from .state_reddit import run_reddit_post_link, run_reddit_subreddit
 from .state_soundcloud import run_soundcloud_link
+from .state_spotify import run_spotify_link
 from .state_web_search import _download_and_send_webpage
 from .youtube.callbacks import create_yt_link_session
 from .youtube.helpers import check_user_limit
@@ -39,6 +40,7 @@ _BARE_KNOWN_URL_RE = re.compile(
     r"x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|"
     r"reddit\.com|redd\.it|"
     r"soundcloud\.com|snd\.sc|"
+    r"open\.spotify\.com|play\.spotify\.com|spotify\.link|spoti\.fi|"
     r"t\.me|telegram\.me|telegram\.dog|github\.com|kaggle\.com|"
     r"chromewebstore\.google\.com|chrome\.google\.com/webstore|"
     r"marketplace\.visualstudio\.com|addons\.mozilla\.org)"
@@ -266,6 +268,20 @@ def detect_link(text: str) -> DetectedLink | None:
         if sc_url:
             return DetectedLink("soundcloud", sc_url, sc_url)
 
+    # 3.8 Spotify (track / album / playlist / short link)
+    if host in (
+        "open.spotify.com",
+        "play.spotify.com",
+        "spotify.link",
+        "www.spotify.link",
+        "spoti.fi",
+    ) and path_parts:
+        from services.spotify import extract_spotify_url
+
+        sp_url = extract_spotify_url(url)
+        if sp_url:
+            return DetectedLink("spotify", sp_url, sp_url)
+
     # 4. Telegram (single post or public channel)
     if host in ("t.me", "telegram.me", "telegram.dog") and path_parts:
         if telegram_telethon.parse_message_link(url):
@@ -461,6 +477,10 @@ async def try_handle_smart_link(
 
     if kind == "soundcloud":
         await run_soundcloud_link(update, context, detected.url, chat_id)
+        return True
+
+    if kind == "spotify":
+        await run_spotify_link(update, context, detected.url, chat_id)
         return True
 
     if kind == "telegram_post":

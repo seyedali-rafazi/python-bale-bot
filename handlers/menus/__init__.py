@@ -62,7 +62,7 @@ from .music import (
     btn_music_track_req,
     btn_music_album_req,
     btn_music_artist_req,
-    btn_music_playlist_req,
+    btn_music_lyrics_req,
     btn_music_identify_req,
 )
 
@@ -133,6 +133,13 @@ from .soundcloud import (
     btn_sc_link_req,
     btn_sc_search_track_req,
     btn_sc_search_set_req,
+)
+
+from .spotify import (
+    btn_spotify_req,
+    btn_sp_link_req,
+    btn_sp_search_track_req,
+    btn_sp_search_playlist_req,
 )
 
 from .admin_panel import (

@@ -40,12 +40,16 @@ async def btn_music_artist_req(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text("🎤 نام خواننده مورد نظر را بفرستید:")
 
 
-async def btn_music_playlist_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def btn_music_lyrics_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_membership(update, context):
         return
     chat_id = str(update.effective_chat.id)
-    set_state(chat_id, "waiting_music_playlist")
-    await update.message.reply_text("🎧 نام یا موضوع پلی‌لیست را بفرستید:")
+    set_state(chat_id, "waiting_music_lyrics")
+    await update.message.reply_text(
+        "📝 یک تیکه از متن یا شعر آهنگ (فارسی یا انگلیسی) را بفرستید:\n"
+        "💡 مثال: `I'm blinded by the lights` یا `برام از آسمون ستاره بچین`\n\n"
+        "هر چقدر جمله دقیق‌تر باشد، نتیجه بهتر پیدا می‌شود."
+    )
 
 
 async def btn_music_identify_req(update: Update, context: ContextTypes.DEFAULT_TYPE):

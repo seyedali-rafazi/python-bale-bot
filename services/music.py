@@ -129,34 +129,6 @@ def _parse_collection_tracks(stdout_text: str, collection_id: str) -> list[dict]
     return tracks
 
 
-def _parse_playlists_output(stdout_text: str, limit: int) -> list[dict]:
-    playlists: list[dict] = []
-    for line in stdout_text.splitlines():
-        line = line.strip()
-        if not line or "|||" not in line:
-            continue
-        parts = line.split("|||")
-        if len(parts) < 2:
-            continue
-        item_id = parts[0].strip()
-        title = parts[1].strip()
-        uploader = (
-            parts[2].strip()
-            if len(parts) > 2 and parts[2].strip().upper() != "NA"
-            else "ناشناس"
-        )
-        if not item_id:
-            continue
-        playlists.append(
-            {
-                "id": item_id,
-                "name": title,
-                "owner": uploader,
-            }
-        )
-    return playlists[:limit]
-
-
 def _build_track_search_cmd(query: str, limit: int) -> list[str]:
     search_query = (
         query
@@ -204,20 +176,6 @@ def _build_collection_tracks_cmd(collection_id: str) -> list[str]:
             "%(id)s|||%(title)s|||%(uploader)s",
             "--skip-download",
             target_url,
-        ]
-    )
-    return cmd
-
-
-def _build_playlist_search_cmd(query: str, limit: int) -> list[str]:
-    cmd = get_base_search_cmd()
-    cmd.extend(
-        [
-            "--flat-playlist",
-            "--print",
-            "%(id)s|||%(title)s|||%(uploader)s",
-            "--skip-download",
-            f"ytsearch{limit}:{query} playlist",
         ]
     )
     return cmd
@@ -340,39 +298,6 @@ async def async_get_artist_top_tracks(artist_id: str) -> list[dict]:
     return await async_search_track(f"{artist_id} top songs", limit=10)
 
 
-async def async_search_playlist(query: str, limit: int = 5) -> list[dict]:
-    if not query or not query.strip():
-        return []
-    clean = query.strip()
-    key = _cache_key("playlist", clean, limit)
-    cached = await cache_get(key)
-    if isinstance(cached, list) and cached:
-        return cached
-
-    async def _fetch():
-        try:
-            async with _MUSIC_SEARCH_SEMAPHORE:
-                rc, out, err = await _run_async_subprocess(
-                    _build_playlist_search_cmd(clean, limit), timeout_sec=45.0
-                )
-            if rc != 0:
-                logger.warning("Error searching playlists: %s", err[:250])
-                return []
-            playlists = _parse_playlists_output(out, limit)
-            if playlists:
-                await cache_set(key, playlists, ttl_sec=_MUSIC_CACHE_TTL_SEC)
-            return playlists
-        except Exception as e:
-            logger.warning("Error in async_search_playlist: %s", e)
-            return []
-
-    return await _dedup_music_search(key, _fetch)
-
-
-async def async_get_playlist_tracks(playlist_id: str) -> list[dict]:
-    return await async_get_album_tracks(playlist_id)
-
-
 # ------------------------------------------------------------------
 # Sync compatibility API
 # ------------------------------------------------------------------
@@ -456,31 +381,3 @@ def search_artist(query: str, limit: int = 5) -> list[dict]:
 
 def get_artist_top_tracks(artist_id: str) -> list[dict]:
     return search_track(f"{artist_id} top songs", limit=10)
-
-
-def search_playlist(query: str, limit: int = 5) -> list[dict]:
-    if not query or not query.strip():
-        return []
-    cmd = _build_playlist_search_cmd(query.strip(), limit)
-    try:
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=45,
-        )
-        if result.returncode != 0:
-            print("❌ Error searching playlists:")
-            print(result.stderr)
-            return []
-        return _parse_playlists_output(result.stdout, limit)
-    except Exception as e:
-        print(f"Error in search_playlist: {e}")
-        return []
-
-
-def get_playlist_tracks(playlist_id: str) -> list[dict]:
-    return get_album_tracks(playlist_id)

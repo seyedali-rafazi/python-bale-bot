@@ -33,10 +33,12 @@ from services.music import (
     async_search_track,
     async_search_album,
     search_artist,
-    async_search_playlist,
     async_get_album_tracks,
-    async_get_playlist_tracks,
     async_get_artist_top_tracks,
+)
+from services.lyrics_search import (
+    async_search_songs_by_lyrics,
+    normalize_lyrics_text,
 )
 from services.music_identify import (
     IDENTIFY_DIR,
@@ -66,6 +68,7 @@ music_download_semaphore = asyncio.Semaphore(MAX_MUSIC_CONCURRENT)
 _MUSIC_IDENTIFY_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("MUSIC_IDENTIFY_CONCURRENT", "3"))))
 _music_track_cache = StateCache(max_capacity=2000, default_ttl=3600.0)
 _music_artist_cache = StateCache(max_capacity=2000, default_ttl=3600.0)
+_music_lyrics_cache = StateCache(max_capacity=3000, default_ttl=1800.0)
 _pending_music_downloads: dict[str, int] = {}
 
 
@@ -546,25 +549,55 @@ async def handle_music_state(
         )
         clear_state(chat_id)
 
-    elif step == "waiting_music_playlist":
-        async with user_action_lock(chat_id, "music_search", timeout_sec=10) as acquired:
-            if not acquired:
-                await update.message.reply_text("⏳ جستجوی قبلی شما در حال انجام است.")
-                return
-            results = await async_search_playlist(text)
-        if not results:
-            await update.message.reply_text("❌ نتیجه‌ای یافت نشد.")
+    elif step == "waiting_music_lyrics":
+        if len(normalize_lyrics_text(text)) < 3:
+            await update.message.reply_text(
+                "❌ متن ارسالی خیلی کوتاه است. لطفاً حداقل یک عبارت کوتاه (۳ حرف یا بیشتر) از متن آهنگ بفرستید."
+            )
             return
 
+        status_msg = await update.message.reply_text("📝 در حال جستجوی آهنگ از روی متن...")
+        async with user_action_lock(chat_id, "music_lyrics_search", timeout_sec=15) as acquired:
+            if not acquired:
+                await safe_edit_or_reply(status_msg, "⏳ جستجوی قبلی شما در حال انجام است.")
+                return
+            results = await async_search_songs_by_lyrics(text, limit=8)
+
+        if not results:
+            await safe_edit_or_reply(
+                status_msg,
+                "❌ آهنگی با این متن پیدا نشد.\n"
+                "💡 سعی کنید بخش دیگری از شعر یا بدون غلط املایی را بفرستید.",
+            )
+            return
+
+        lines = ["📝 آهنگ‌های یافت‌شده از روی متن:\n"]
         keyboard = []
-        for item in results:
-            btn_text = f"{item['name']} (ایجاد کننده: {item.get('owner', 'ناشناس')})"
+        for idx, item in enumerate(results, start=1):
+            title = str(item.get("title") or "بدون عنوان").strip()
+            artist = str(item.get("artist") or "ناشناس").strip()
+            snippet = str(item.get("snippet") or "").strip()
+            tok = uuid.uuid4().hex[:10]
+            _music_lyrics_cache[tok] = item
+
+            entry_line = f"{idx}. {title}" + (f" — {artist}" if artist and artist != "ناشناس" else "")
+            if snippet:
+                preview = snippet[:75] + ("…" if len(snippet) > 75 else "")
+                entry_line += f"\n   «{preview}»"
+            lines.append(entry_line)
+
+            btn_label = f"{idx}. {title}" + (f" - {artist}" if artist and artist != "ناشناس" else "")
+            if len(btn_label) > 52:
+                btn_label = btn_label[:51].rstrip() + "…"
             keyboard.append(
-                [InlineKeyboardButton(btn_text, callback_data=f"playlist_{item['id']}")]
+                [InlineKeyboardButton(btn_label, callback_data=f"lyricdl_{tok}")]
             )
 
-        await update.message.reply_text(
-            "پلی‌لیست‌های یافت شده:", reply_markup=InlineKeyboardMarkup(keyboard)
+        lines.append("\nبرای دانلود روی آهنگ مورد نظر بزنید 👇")
+        await safe_edit_or_reply(
+            status_msg,
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
         clear_state(chat_id)
 
@@ -601,23 +634,87 @@ async def handle_music_callback(update: Update, context: ContextTypes.DEFAULT_TY
             "آهنگ‌های این آلبوم:", reply_markup=InlineKeyboardMarkup(keyboard)
         )
 
-    elif data.startswith("playlist_"):
-        playlist_id = data.split("_", 1)[1]
-        async with user_action_lock(chat_id, "music_browse", timeout_sec=10) as acquired:
-            if not acquired:
-                await query.message.reply_text("⏳ درخواست قبلی شما در حال انجام است.")
-                return
-            tracks = await async_get_playlist_tracks(playlist_id)
-        if not tracks:
-            await query.message.reply_text("❌ آهنگی در این پلی‌لیست یافت نشد.")
+    elif data.startswith("lyricdl_"):
+        tok = data[len("lyricdl_") :]
+        item = _music_lyrics_cache.get(tok)
+        if not item:
+            await query.message.reply_text(
+                "⚠️ اطلاعات این نتیجه منقضی شده است. لطفاً متن آهنگ را دوباره جستجو کنید."
+            )
             return
 
+        can_download, limit = await _can_download_music(chat_id)
+        if not can_download:
+            await query.message.reply_text(
+                f"❌ محدودیت دانلود روزانه شما به پایان رسیده است ($ {limit} $ آهنگ).\nفردا مجدداً تلاش کنید."
+            )
+            return
+
+        title = str(item.get("title") or "Unknown Track").strip()
+        performer = str(item.get("artist") or "ناشناس").strip()
+        track_id = str(item.get("yt_video_id") or "").strip()
+
+        if not track_id:
+            search_q = f"{performer} {title}" if performer and performer != "ناشناس" else title
+            try:
+                yt_hits = await async_search_track(search_q, limit=3)
+            except Exception:
+                yt_hits = []
+            if not yt_hits:
+                await query.message.reply_text("❌ نسخه صوتی این آهنگ در یوتیوب پیدا نشد.")
+                return
+            track_id = str(yt_hits[0].get("id") or "").strip()
+            if not track_id:
+                await query.message.reply_text("❌ نسخه صوتی این آهنگ در یوتیوب پیدا نشد.")
+                return
+            item["yt_video_id"] = track_id
+
+        safe_filename = "".join(
+            c for c in f"{performer} - {title}" if c.isalnum() or c in " -_"
+        ).strip() or "track"
+
+        if not is_s3_enabled():
+            async with user_action_lock(chat_id, "music_dl", timeout_sec=10) as acquired:
+                if not acquired:
+                    await query.message.reply_text("⏳ درخواست شما در حال ثبت است. لطفاً صبر کنید.")
+                    return
+
+                can_download, limit = await _can_download_music(chat_id)
+                if not can_download:
+                    await query.message.reply_text(
+                        f"❌ محدودیت دانلود روزانه شما به پایان رسیده است ($ {limit} $ آهنگ).\nفردا مجدداً تلاش کنید."
+                    )
+                    return
+
+                _pending_music_downloads[str(chat_id)] = _pending_music_downloads.get(str(chat_id), 0) + 1
+                track_task(
+                    background_download_task(
+                        context,
+                        chat_id,
+                        track_id,
+                        title,
+                        performer,
+                        safe_filename,
+                        destination="telegram",
+                    ),
+                    name=f"music_dl_tel_{chat_id}",
+                )
+            return
+
+        _music_track_cache[f"{chat_id}:{track_id}"] = {
+            "title": title,
+            "performer": performer,
+            "safe_filename": safe_filename,
+        }
         keyboard = [
-            [InlineKeyboardButton(t["name"], callback_data=f"dltrack_{t['id']}")]
-            for t in tracks
+            [
+                InlineKeyboardButton("📱 بله", callback_data=f"dltrack_tel_{track_id}"),
+                InlineKeyboardButton("☁️ فضای ابری", callback_data=f"dltrack_cloud_{track_id}"),
+            ]
         ]
         await query.message.reply_text(
-            "آهنگ‌های پلی‌لیست:", reply_markup=InlineKeyboardMarkup(keyboard)
+            f"🎵 {title} — {performer}\n📍 لطفاً محل آپلود فایل را انتخاب کنید:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
         )
 
     elif data.startswith("artist_"):

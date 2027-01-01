@@ -19,7 +19,7 @@ def get_main_menu_keyboard():
             KeyboardButton(BTN_BUY_VIP),
         ],
         [KeyboardButton(BTN_DL_YOUTUBE)],
-        [KeyboardButton(BTN_DL_TIKTOK), KeyboardButton(BTN_SOUNDCLOUD)],
+        [KeyboardButton(BTN_DL_TIKTOK), KeyboardButton(BTN_SOUNDCLOUD), KeyboardButton(BTN_SPOTIFY)],
         [KeyboardButton(BTN_TWITTER), KeyboardButton(BTN_REDDIT), KeyboardButton(BTN_DL_INSTA)],
         [
             KeyboardButton(BTN_PINTEREST),
@@ -76,7 +76,7 @@ def get_ai_menu_keyboard():
 def get_music_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_MUSIC_TRACK), KeyboardButton(BTN_MUSIC_ALBUM)],
-        [KeyboardButton(BTN_MUSIC_ARTIST), KeyboardButton(BTN_MUSIC_PLAYLIST)],
+        [KeyboardButton(BTN_MUSIC_ARTIST), KeyboardButton(BTN_MUSIC_LYRICS)],
         [KeyboardButton(BTN_MUSIC_IDENTIFY)],
         [KeyboardButton(BTN_BACK)],
     ]
@@ -338,6 +338,16 @@ def get_soundcloud_menu_keyboard():
     keyboard = [
         [KeyboardButton(BTN_SC_LINK)],
         [KeyboardButton(BTN_SC_SEARCH_TRACK), KeyboardButton(BTN_SC_SEARCH_SET)],
+        [KeyboardButton(BTN_BACK)],
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
+
+
+@lru_cache(maxsize=1)
+def get_spotify_menu_keyboard():
+    keyboard = [
+        [KeyboardButton(BTN_SP_LINK)],
+        [KeyboardButton(BTN_SP_SEARCH_TRACK), KeyboardButton(BTN_SP_SEARCH_PLAYLIST)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

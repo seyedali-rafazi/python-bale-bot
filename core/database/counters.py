@@ -23,6 +23,7 @@ _ALLOWED_COUNTER_COLUMNS = frozenset(
         ("twitter_count", "twitter_date"),
         ("reddit_count", "reddit_date"),
         ("soundcloud_count", "soundcloud_date"),
+        ("spotify_count", "spotify_date"),
         ("gh_count", "gh_date"),
         ("tg_count", "tg_date"),
         ("kaggle_count", "kaggle_date"),

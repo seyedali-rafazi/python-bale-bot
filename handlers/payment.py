@@ -38,6 +38,7 @@ async def btn_buy_vip(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • 𝕏 توییتر / X: {get_limit("twitter_usage", 1)} درخواست در روز
 • 🟠 ردیت: {get_limit("reddit_usage", 1)} درخواست در روز
 • 🎧 ساندکلاد: {get_limit("soundcloud_usage", 1)} درخواست در روز
+• 🟢 اسپاتیفای: {get_limit("spotify_usage", 1)} درخواست در روز
 • 📌 پینترست: {get_limit("pinterest_search", 1)} جستجو در روز
 • 🎶 موسیقی: {get_limit("music_download", 1)} دانلود در روز
 • ✈️ تلگرام: {get_limit("telegram_download", 1)} دریافت در روز

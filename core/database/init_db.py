@@ -51,6 +51,8 @@ CREATE TABLE IF NOT EXISTS users (
     reddit_date TEXT,
     soundcloud_count INTEGER DEFAULT 0,
     soundcloud_date TEXT,
+    spotify_count INTEGER DEFAULT 0,
+    spotify_date TEXT,
     is_blocked INTEGER DEFAULT 0,
     blocked_at TEXT
 );
@@ -217,6 +219,8 @@ async def init_db():
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS reddit_date TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_count INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS soundcloud_date TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS spotify_count INTEGER DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS spotify_date TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INTEGER DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TEXT")
         await conn.execute(

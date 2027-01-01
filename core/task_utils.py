@@ -83,6 +83,8 @@ def _classify_task_category(name: str) -> str:
         return "reddit"
     if "soundcloud" in n or n.startswith("sc_"):
         return "soundcloud"
+    if "spotify" in n or n.startswith("sp_"):
+        return "spotify"
     if "github" in n or n.startswith("gh_"):
         return "github"
     if "kaggle" in n:
