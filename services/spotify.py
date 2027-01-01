@@ -46,7 +46,7 @@ from core.task_utils import remove_file_async
 from services.cache_service import cache_get, cache_set
 from services.http_client import get_http_session
 from services.redis_client import get_async_redis, mark_redis_failure
-from services.youtube import get_base_search_cmd, get_ytdlp_executable
+from services.youtube import _base_ytdlp_cmd, get_base_search_cmd
 from services.zip_utils import build_zip_and_split
 
 load_dotenv()
@@ -1530,9 +1530,10 @@ async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None
     art_task = asyncio.create_task(async_download_spotify_artwork(track.get("artwork_url")))
 
     cmd = [
-        *get_ytdlp_executable(),
-        "--no-playlist",
+        *_base_ytdlp_cmd(),
         "--no-warnings",
+        "-f",
+        "bestaudio/best",
         "--extract-audio",
         "--audio-format",
         "mp3",
@@ -1572,8 +1573,15 @@ async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None
     raw_path = _find_downloaded_audio(base_prefix)
     if not raw_path or not os.path.exists(raw_path):
         art_task.cancel()
-        err_txt = (err or b"").decode("utf-8", errors="ignore").lower()
-        if "larger than max-filesize" in err_txt:
+        err_txt = (err or b"").decode("utf-8", errors="ignore")
+        if err_txt.strip():
+            logger.warning(
+                "Spotify yt-dlp failed for %s (rc=%s): %s",
+                yt_vid,
+                proc.returncode if proc else "?",
+                err_txt.strip()[-500:],
+            )
+        if "larger than max-filesize" in err_txt.lower():
             raise SpotifyTooLargeError("حجم فایل صوتی بیشتر از حد مجاز سرور است.")
         raise SpotifyAudioMatchError("دانلود فایل صوتی این آهنگ ناموفق بود.")
 

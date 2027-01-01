@@ -419,7 +419,7 @@ async def _upload_single_to_s3(
         if not s3_url:
             await release_cloud_quota(chat_id, file_size_mb)
             await safe_edit_or_reply(status_msg, "❌ آپلود در فضای ابری ناموفق بود.")
-            await log_upload_failed("spotify", chat_id, "s3_upload_failed")
+            await log_upload_failed("spotify", chat_id)
             return False
 
         await record_cloud_upload(
@@ -441,7 +441,7 @@ async def _upload_single_to_s3(
         await release_cloud_quota(chat_id, file_size_mb)
         logger.warning("Spotify S3 upload failed: %s", exc)
         await safe_edit_or_reply(status_msg, "❌ خطا در آپلود به فضای ابری.")
-        await log_upload_failed("spotify", chat_id, "s3_upload_exception")
+        await log_upload_failed("spotify", chat_id)
         return False
 
 
@@ -496,7 +496,7 @@ async def _run_track_download_job(
         fsize = await get_file_size_async(file_path)
         if fsize <= 0:
             await safe_edit_or_reply(status_msg, "❌ فایل دانلود شده خالی یا خراب بود.")
-            await log_upload_failed("spotify", chat_id, "empty_file")
+            await log_upload_failed("spotify", chat_id)
             return
 
         if destination == "s3" and is_s3_enabled():
@@ -534,17 +534,17 @@ async def _run_track_download_job(
             await increment_spotify_usage(chat_id)
     except SpotifyQueueFullError as exc:
         await safe_edit_or_reply(status_msg, f"⏳ {exc}")
-        await log_upload_failed("spotify", chat_id, "queue_full")
+        await log_upload_failed("spotify", chat_id)
     except (SpotifyNotFoundError, SpotifyTooLargeError, SpotifyAudioMatchError, SpotifyRateLimitError) as exc:
         await safe_edit_or_reply(status_msg, f"❌ {exc}")
-        await log_upload_failed("spotify", chat_id, type(exc).__name__)
+        await log_upload_failed("spotify", chat_id)
     except SpotifyError as exc:
         await safe_edit_or_reply(status_msg, f"❌ {exc}")
-        await log_upload_failed("spotify", chat_id, "spotify_error")
+        await log_upload_failed("spotify", chat_id)
     except Exception as exc:
         logger.exception("Spotify download task failed for %s: %s", chat_id, exc)
         await safe_edit_or_reply(status_msg, "❌ خطای غیرمنتظره در دانلود آهنگ. لطفاً دوباره تلاش کنید.")
-        await log_upload_failed("spotify", chat_id, "unexpected_error")
+        await log_upload_failed("spotify", chat_id)
     finally:
         _dec_pending(chat_id)
         if file_path:
@@ -676,11 +676,11 @@ async def _run_playlist_zip_job(
         await safe_edit_or_reply(status_msg, f"⏳ {exc}")
     except SpotifyError as exc:
         await safe_edit_or_reply(status_msg, f"❌ {exc}")
-        await log_upload_failed("spotify", chat_id, "zip_spotify_error")
+        await log_upload_failed("spotify", chat_id)
     except Exception as exc:
         logger.exception("Spotify ZIP task failed for %s: %s", chat_id, exc)
         await safe_edit_or_reply(status_msg, "❌ خطا در ساخت یا ارسال فایل ZIP پلی‌لیست.")
-        await log_upload_failed("spotify", chat_id, "zip_unexpected_error")
+        await log_upload_failed("spotify", chat_id)
     finally:
         _dec_pending(chat_id)
         if temp_dir:
