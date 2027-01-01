@@ -60,6 +60,8 @@ CREATE INDEX IF NOT EXISTS idx_users_vip_expire
 CREATE INDEX IF NOT EXISTS idx_users_is_vip_active
     ON users(user_id)
     WHERE is_vip = 1;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_blocked INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked_at TEXT;
 CREATE INDEX IF NOT EXISTS idx_users_is_blocked
     ON users(user_id)
     WHERE is_blocked = 1;
