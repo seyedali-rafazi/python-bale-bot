@@ -512,18 +512,39 @@ async def _run_track_download_job(
             )
         else:
             caption = f"🟢 {title}\n🎤 {performer}"
-            async with bounded_large_upload():
-                await send_media_with_split(
-                    bot=context.bot,
-                    chat_id=chat_id,
-                    file_path=file_path,
-                    media_type="audio",
-                    caption=caption,
-                    title=title,
-                    performer=performer if performer != "Unknown Artist" else None,
-                    filename=f"{safe_name}.mp3",
-                    status_msg=status_msg,
-                )
+
+            async def _on_splitting(size_mb: float) -> None:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=status_msg.message_id,
+                        text=f"✂️ حجم فایل صوتی ({size_mb} مگابایت) بالای سقف بله است. در حال تقسیم به پارت‌های قابل پخش...",
+                    )
+                except BadRequest:
+                    pass
+
+            async def _on_sending_part(idx: int, total: int) -> None:
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=status_msg.message_id,
+                        text=f"📤 در حال ارسال پارت {idx} از {total}...",
+                    )
+                except BadRequest:
+                    pass
+
+            await send_media_with_split(
+                bot=context.bot,
+                chat_id=chat_id,
+                file_path=file_path,
+                media_type="audio",
+                caption=caption,
+                title=title,
+                performer=performer if performer != "Unknown Artist" else None,
+                filename=f"{safe_name}.mp3",
+                on_splitting=_on_splitting,
+                on_sending_part=_on_sending_part,
+            )
             try:
                 await status_msg.delete()
             except Exception:

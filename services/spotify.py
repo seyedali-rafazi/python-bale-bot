@@ -35,6 +35,7 @@ import shutil
 import tempfile
 import time
 from typing import Any, Awaitable, Callable
+import unicodedata
 from urllib.parse import quote, urlparse
 import uuid
 import zipfile
@@ -1294,8 +1295,21 @@ async def get_spotify_playlist_detail(playlist: dict[str, Any]) -> dict[str, Any
 # =========================================================
 
 
+def _strip_latin_accents(text: str) -> str:
+    """Fold Latin diacritics (e.g. château -> chateau) without altering Persian/Arabic script."""
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x00C0 <= code <= 0x024F or 0x1E00 <= code <= 0x1EFF:
+            decomposed = unicodedata.normalize("NFKD", ch)
+            out.append("".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _normalize_match_text(text: str) -> str:
-    s = (text or "").lower()
+    s = _strip_latin_accents((text or "").lower())
     s = re.sub(r"[\(\[\{].*?[\)\]\}]", " ", s)
     s = re.sub(r"\b(feat|ft|featuring)\.?\b", " ", s)
     s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", s)
@@ -1366,22 +1380,48 @@ def score_audio_candidate(track: dict[str, Any], candidate: dict[str, Any]) -> f
     return score
 
 
-async def _find_best_youtube_match(track: dict[str, Any]) -> str:
-    """Resolve the best matching YouTube video ID for a Spotify track (cached 7 days)."""
-    existing_vid = str(track.get("yt_video_id") or "").strip()
-    if existing_vid:
-        return existing_vid
+_MAX_YT_CANDIDATE_ATTEMPTS = 3
 
+_YT_UNAVAILABLE_MARKERS = (
+    "video unavailable",
+    "this video is not available",
+    "this video is unavailable",
+    "private video",
+    "video has been removed",
+    "has not made this video available",
+    "not available in your country",
+    "members-only",
+    "join this channel to get access",
+)
+
+
+def _is_yt_video_unavailable(err_txt: str) -> bool:
+    low = (err_txt or "").lower()
+    return any(marker in low for marker in _YT_UNAVAILABLE_MARKERS)
+
+
+def _track_match_cache_key(track: dict[str, Any]) -> str | None:
     sp_id = str(track.get("id") or "").strip()
+    title = str(track.get("title") or "").strip()
+    artist = str(track.get("artist") or "").strip()
+    if sp_id:
+        return _cache_key("ytmatch", sp_id)
+    if title:
+        return _cache_key("ytmatch", f"{artist}:{title}")
+    return None
+
+
+async def _find_youtube_match_candidates(
+    track: dict[str, Any],
+    *,
+    exclude_ids: set[str] | None = None,
+    max_candidates: int = 4,
+) -> list[str]:
+    """Search YouTube and return ranked playable-candidate video IDs for a track."""
     title = str(track.get("title") or "").strip()
     artist = str(track.get("artist") or "").strip()
     if not title:
         raise SpotifyAudioMatchError("نام آهنگ برای جستجوی صوتی مشخص نیست.")
-
-    match_key = _cache_key("ytmatch", sp_id or f"{artist}:{title}")
-    cached_vid = await cache_get(match_key)
-    if isinstance(cached_vid, str) and len(cached_vid) == 11:
-        return cached_vid
 
     query = f"{artist} {title} audio".strip() if artist and artist != "Unknown Artist" else f"{title} audio"
     candidates = await _run_ytdlp_json_lines(
@@ -1389,24 +1429,40 @@ async def _find_best_youtube_match(track: dict[str, Any]) -> str:
         timeout_sec=SPOTIFY_SEARCH_TIMEOUT_SEC,
     )
     if not candidates:
-        raise SpotifyAudioMatchError("نسخه صوتی منطبق برای این آهنگ پیدا نشد.")
+        return []
 
-    best_vid = None
-    best_score = float("-inf")
+    excluded = exclude_ids or set()
+    scored: list[tuple[float, str]] = []
+    seen: set[str] = set()
     for cand in candidates:
         vid = str(cand.get("id") or "").strip()
-        if not vid or len(vid) != 11:
+        if not vid or len(vid) != 11 or vid in excluded or vid in seen:
             continue
+        seen.add(vid)
         sc = score_audio_candidate(track, cand)
-        if sc > best_score:
-            best_score = sc
-            best_vid = vid
+        if sc >= -15.0:
+            scored.append((sc, vid))
 
-    if not best_vid or best_score < -15.0:
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [vid for _sc, vid in scored[: max(1, max_candidates)]]
+
+
+async def _find_best_youtube_match(track: dict[str, Any]) -> str:
+    """Resolve the best matching YouTube video ID for a Spotify track."""
+    existing_vid = str(track.get("yt_video_id") or "").strip()
+    if existing_vid:
+        return existing_vid
+
+    match_key = _track_match_cache_key(track)
+    if match_key:
+        cached_vid = await cache_get(match_key)
+        if isinstance(cached_vid, str) and len(cached_vid) == 11:
+            return cached_vid
+
+    candidates = await _find_youtube_match_candidates(track, max_candidates=1)
+    if not candidates:
         raise SpotifyAudioMatchError("نسخه صوتی دقیق و مطمئنی برای این آهنگ پیدا نشد.")
-
-    await cache_set(match_key, best_vid, ttl_sec=SPOTIFY_MATCH_CACHE_TTL)
-    return best_vid
+    return candidates[0]
 
 
 # =========================================================
@@ -1516,21 +1572,39 @@ def _find_downloaded_audio(prefix: str) -> str | None:
 # =========================================================
 
 
-async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None = None) -> tuple[str, dict[str, Any]]:
-    """Core track download (caller MUST hold a `download_queue.slot()`)."""
-    out_dir = target_dir or DOWNLOAD_DIR
-    os.makedirs(out_dir, exist_ok=True)
+def _build_spotify_ytdlp_cmd(*, use_embed_client: bool = False) -> list[str]:
+    """Build yt-dlp base command for Spotify audio downloads.
 
-    yt_vid = await _find_best_youtube_match(track)
+    Default (`use_embed_client=False`) strips `youtube:player_client=android_embed,web_embedded`
+    so yt-dlp can fetch pure audio-only streams (faster, smaller) and download music tracks
+    whose record labels disable embedding. Keeps IPv4/IPv6 flags, node JS runtime, ejs, and cookies.
+    """
+    base = list(_base_ytdlp_cmd())
+    if use_embed_client:
+        return base
+    filtered: list[str] = []
+    skip_next = False
+    for i, arg in enumerate(base):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--extractor-args" and i + 1 < len(base) and "player_client=" in base[i + 1]:
+            skip_next = True
+            continue
+        filtered.append(arg)
+    return filtered
+
+
+async def _run_single_ytdlp_audio(
+    yt_vid: str,
+    base_prefix: str,
+    out_template: str,
+    *,
+    use_embed_client: bool = False,
+) -> tuple[str | None, str, int]:
     yt_url = f"https://www.youtube.com/watch?v={yt_vid}"
-    base_prefix = os.path.join(out_dir, f"sp_{uuid.uuid4().hex[:12]}")
-    out_template = f"{base_prefix}.%(ext)s"
-
-    # Kick off cover download concurrently with audio download
-    art_task = asyncio.create_task(async_download_spotify_artwork(track.get("artwork_url")))
-
     cmd = [
-        *_base_ytdlp_cmd(),
+        *_build_spotify_ytdlp_cmd(use_embed_client=use_embed_client),
         "--no-warnings",
         "-f",
         "bestaudio/best",
@@ -1554,7 +1628,6 @@ async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None
         )
         _out, err = await asyncio.wait_for(proc.communicate(), timeout=SPOTIFY_DL_TIMEOUT_SEC)
     except asyncio.TimeoutError:
-        art_task.cancel()
         if proc is not None:
             try:
                 proc.kill()
@@ -1565,31 +1638,150 @@ async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None
             await remove_file_async(leftover)
         raise SpotifyError("زمان دانلود آهنگ به پایان رسید. لطفاً دوباره تلاش کنید.")
     except BaseException:
-        art_task.cancel()
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
         for leftover in glob.glob(f"{base_prefix}.*"):
             await remove_file_async(leftover)
         raise
 
     raw_path = _find_downloaded_audio(base_prefix)
-    if not raw_path or not os.path.exists(raw_path):
-        art_task.cancel()
-        err_txt = (err or b"").decode("utf-8", errors="ignore")
-        if err_txt.strip():
-            logger.warning(
-                "Spotify yt-dlp failed for %s (rc=%s): %s",
-                yt_vid,
-                proc.returncode if proc else "?",
-                err_txt.strip()[-500:],
+    err_txt = (err or b"").decode("utf-8", errors="ignore")
+    rc = proc.returncode if proc and proc.returncode is not None else -1
+    if raw_path and os.path.exists(raw_path):
+        return raw_path, err_txt, rc
+    for leftover in glob.glob(f"{base_prefix}.*"):
+        await remove_file_async(leftover)
+    return None, err_txt, rc
+
+
+async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Core track download (caller MUST hold a `download_queue.slot()`)."""
+    out_dir = target_dir or DOWNLOAD_DIR
+    os.makedirs(out_dir, exist_ok=True)
+
+    match_key = _track_match_cache_key(track)
+    candidate_queue: list[str] = []
+    searched_alternatives = False
+
+    cached_vid = await cache_get(match_key) if match_key else None
+    if isinstance(cached_vid, str) and len(cached_vid) == 11:
+        candidate_queue.append(cached_vid)
+
+    existing_vid = str(track.get("yt_video_id") or "").strip()
+    if existing_vid and len(existing_vid) == 11 and existing_vid not in candidate_queue:
+        candidate_queue.append(existing_vid)
+
+    if not candidate_queue:
+        searched_alternatives = True
+        candidate_queue = await _find_youtube_match_candidates(
+            track, max_candidates=_MAX_YT_CANDIDATE_ATTEMPTS
+        )
+        if not candidate_queue:
+            raise SpotifyAudioMatchError("نسخه صوتی دقیق و مطمئنی برای این آهنگ پیدا نشد.")
+
+    # Kick off cover download concurrently with audio download
+    art_task = asyncio.create_task(async_download_spotify_artwork(track.get("artwork_url")))
+
+    tried: set[str] = set()
+    raw_path: str | None = None
+    winning_vid: str | None = None
+    last_err_txt = ""
+    attempts = 0
+
+    try:
+        while attempts < _MAX_YT_CANDIDATE_ATTEMPTS:
+            # Refill queue from YouTube search if initial cached/pre-selected ID failed
+            while candidate_queue and candidate_queue[0] in tried:
+                candidate_queue.pop(0)
+            if not candidate_queue:
+                if searched_alternatives or not str(track.get("title") or "").strip():
+                    break
+                searched_alternatives = True
+                try:
+                    alts = await _find_youtube_match_candidates(
+                        track,
+                        exclude_ids=tried,
+                        max_candidates=_MAX_YT_CANDIDATE_ATTEMPTS,
+                    )
+                except SpotifyError:
+                    alts = []
+                candidate_queue.extend(v for v in alts if v not in tried)
+                if not candidate_queue:
+                    break
+
+            yt_vid = candidate_queue.pop(0)
+            tried.add(yt_vid)
+            attempts += 1
+
+            base_prefix = os.path.join(out_dir, f"sp_{uuid.uuid4().hex[:12]}")
+            out_template = f"{base_prefix}.%(ext)s"
+
+            raw_path, err_txt, rc = await _run_single_ytdlp_audio(
+                yt_vid, base_prefix, out_template, use_embed_client=False
             )
-        if "larger than max-filesize" in err_txt.lower():
+            if not raw_path and "larger than max-filesize" in err_txt.lower():
+                raise SpotifyTooLargeError("حجم فایل صوتی بیشتر از حد مجاز سرور است.")
+
+            # If default client failed for a non-availability reason (e.g. client/403), retry with embed client
+            if not raw_path and not _is_yt_video_unavailable(err_txt):
+                raw_path, err_txt2, rc2 = await _run_single_ytdlp_audio(
+                    yt_vid, base_prefix, out_template, use_embed_client=True
+                )
+                if err_txt2.strip():
+                    err_txt = err_txt2
+                    rc = rc2
+                if not raw_path and "larger than max-filesize" in err_txt.lower():
+                    raise SpotifyTooLargeError("حجم فایل صوتی بیشتر از حد مجاز سرور است.")
+
+            if raw_path and os.path.exists(raw_path):
+                winning_vid = yt_vid
+                break
+
+            last_err_txt = err_txt
+            if err_txt.strip():
+                logger.warning(
+                    "Spotify yt-dlp failed for %s (attempt %d/%d, rc=%s): %s",
+                    yt_vid,
+                    attempts,
+                    _MAX_YT_CANDIDATE_ATTEMPTS,
+                    rc,
+                    err_txt.strip()[-500:],
+                )
+    except BaseException:
+        art_task.cancel()
+        try:
+            await art_task
+        except BaseException:
+            pass
+        raise
+
+    if not raw_path or not winning_vid or not os.path.exists(raw_path):
+        art_task.cancel()
+        try:
+            await art_task
+        except BaseException:
+            pass
+        if "larger than max-filesize" in last_err_txt.lower():
             raise SpotifyTooLargeError("حجم فایل صوتی بیشتر از حد مجاز سرور است.")
         raise SpotifyAudioMatchError("دانلود فایل صوتی این آهنگ ناموفق بود.")
 
     fsize = await asyncio.to_thread(os.path.getsize, raw_path)
     if fsize > SPOTIFY_MAX_BYTES:
         art_task.cancel()
+        try:
+            await art_task
+        except BaseException:
+            pass
         await remove_file_async(raw_path)
         raise SpotifyTooLargeError("حجم فایل صوتی بیشتر از حد مجاز سرور است.")
+
+    # Cache the verified playable YouTube match only after download succeeds
+    if match_key:
+        await cache_set(match_key, winning_vid, ttl_sec=SPOTIFY_MATCH_CACHE_TTL)
 
     try:
         artwork_bytes = await art_task
@@ -1597,7 +1789,7 @@ async def _download_track_unlocked(track: dict[str, Any], target_dir: str | None
         artwork_bytes = None
 
     final_path = await _embed_id3_and_cover(raw_path, track, artwork_bytes)
-    enriched = {**track, "yt_video_id": yt_vid}
+    enriched = {**track, "yt_video_id": winning_vid}
     return final_path, enriched
 
 
@@ -1618,7 +1810,7 @@ async def async_download_spotify_set_zip(
     collection: dict[str, Any],
     max_part_bytes: int | None = None,
     progress_cb: Callable[[int, int, int], Awaitable[Any]] | None = None,
-) -> tuple[list[str], int, int, str]:
+) -> tuple[list[str], int, int, str, str, str]:
     """
     Download up to `SPOTIFY_ZIP_MAX_TRACKS` tracks from a playlist/album into ZIP archive(s).
     Shares the global `download_queue` (max 2 parallel per ZIP so big playlists never starve other users).
