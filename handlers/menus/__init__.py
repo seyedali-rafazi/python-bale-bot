@@ -79,6 +79,7 @@ from .tiktok import (
 from .github import (
     btn_prog_github_menu,
     btn_gh_dl_req,
+    btn_gh_releases_req,
     btn_gh_user_req,
     btn_gh_search_req,
 )

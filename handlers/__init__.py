@@ -50,6 +50,7 @@ from .menus import (
     btn_prog_vscode_req,
     btn_prog_github_menu,
     btn_gh_dl_req,
+    btn_gh_releases_req,
     btn_gh_user_req,
     btn_gh_search_req,
     btn_profile_req,
@@ -240,6 +241,7 @@ def register_all_handlers(application):
         BTN_PROG_VSCODE: btn_prog_vscode_req,
         BTN_PROG_GITHUB: btn_prog_github_menu,
         BTN_GH_DL_REPO: btn_gh_dl_req,
+        BTN_GH_RELEASES: btn_gh_releases_req,
         BTN_GH_USER: btn_gh_user_req,
         BTN_GH_SEARCH: btn_gh_search_req,
         BTN_MUSIC: btn_music_menu,
@@ -404,7 +406,7 @@ def register_all_handlers(application):
         CallbackQueryHandler(web_search_callback, pattern=r"^webres_\d+$")
     )
     application.add_handler(
-        CallbackQueryHandler(github_callback_handler, pattern=r"^ghdl_")
+        CallbackQueryHandler(github_callback_handler, pattern=r"^gh(dl|rel)_")
     )
     application.add_handler(
         CallbackQueryHandler(kaggle_callback_handler, pattern=r"^kgdl_")

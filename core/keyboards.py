@@ -161,7 +161,7 @@ def get_tiktok_menu_keyboard():
 @lru_cache(maxsize=1)
 def get_github_menu_keyboard():
     keyboard = [
-        [KeyboardButton(BTN_GH_DL_REPO)],
+        [KeyboardButton(BTN_GH_DL_REPO), KeyboardButton(BTN_GH_RELEASES)],
         [KeyboardButton(BTN_GH_SEARCH), KeyboardButton(BTN_GH_USER)],
         [KeyboardButton(BTN_BACK)],
     ]

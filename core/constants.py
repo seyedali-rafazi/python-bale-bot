@@ -87,6 +87,7 @@ BTN_TT_TREND = "🔥 ویدیوهای ترند تیک‌تاک"
 # منوی گیت‌هاب
 BTN_PROG_GITHUB = "🐙 گیت‌هاب"
 BTN_GH_DL_REPO = "📥 دانلود ریپازیتوری"
+BTN_GH_RELEASES = "📦 ریلیزها (Releases)"
 BTN_GH_SEARCH = "🔍 جستجو در گیت‌هاب"
 BTN_GH_USER = "👤 ریپازیتوری‌های کاربر"
 

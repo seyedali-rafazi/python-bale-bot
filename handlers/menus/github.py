@@ -24,6 +24,17 @@ async def btn_gh_dl_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def btn_gh_releases_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_membership(update, context):
+        return
+    set_state(str(update.effective_chat.id), "waiting_gh_releases")
+    await update.message.reply_text(
+        "📦 لینک یا نام کامل ریپازیتوری را برای مشاهده و دانلود **ریلیزها (Releases)** وارد کنید:\n"
+        "مثال: `2dust/v2rayNG` یا `https://github.com/2dust/v2rayNG`",
+        parse_mode="Markdown",
+    )
+
+
 async def btn_gh_user_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await ensure_membership(update, context):
         return
