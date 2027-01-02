@@ -10,12 +10,89 @@ from telegram.ext import ContextTypes
 
 from core.state_manager import set_state
 from core.constants import BTN_YT_VIDEO, BTN_YT_AUDIO, BTN_BACK, is_s3_enabled
+from core.limits import get_limit
 from core.keyboards import (
     get_main_menu_keyboard,
     get_yt_format_keyboard,
     get_yt_delivery_keyboard,
 )
-from services.youtube import async_search_yt_videos, get_video_info_cached
+from services.youtube import (
+    async_search_yt_videos,
+    async_search_yt_videos_range,
+    get_video_info_cached,
+)
+
+BTN_YT_PREV_PAGE = "⬅️ صفحه قبل"
+BTN_YT_NEXT_PAGE = "➡️ صفحه بعد"
+_YT_MAX_PAGINATED_ITEMS = 100
+_YT_GLOBAL_BATCH_SIZE = 30
+_YT_CHANNEL_BATCH_SIZE = 25
+
+
+async def _send_yt_paginated_results(
+    message,
+    chat_id: str,
+    *,
+    header: str,
+    source_query: str,
+    all_videos: list[dict],
+    page: int,
+    page_size: int,
+    batch_size: int,
+    has_more: bool,
+    two_columns: bool = False,
+) -> None:
+    """Render one page of YouTube search/channel results with Next/Previous buttons."""
+    total_loaded = len(all_videos)
+    max_page = max(0, (total_loaded - 1) // page_size) if total_loaded else 0
+    page = max(0, min(page, max_page))
+    start_i = page * page_size
+    page_videos = all_videos[start_i : start_i + page_size]
+
+    range_start = start_i + 1
+    range_end = start_i + len(page_videos)
+    res_text = f"{header}\n📄 صفحه {page + 1} (موارد {range_start} تا {range_end}):\n\n"
+
+    keyboard: list[list[KeyboardButton]] = []
+    for idx, vid in enumerate(page_videos, 1):
+        res_text += f"{idx}️⃣ {vid['title']}\n\n"
+        btn = KeyboardButton(f"📥 دانلود ویدیو {idx}")
+        if two_columns and idx % 2 == 0 and keyboard:
+            keyboard[-1].append(btn)
+        else:
+            keyboard.append([btn])
+
+    can_prev = page > 0
+    can_next = (start_i + page_size < total_loaded) or (
+        has_more and total_loaded < _YT_MAX_PAGINATED_ITEMS
+    )
+    nav_row: list[KeyboardButton] = []
+    if can_prev:
+        nav_row.append(KeyboardButton(BTN_YT_PREV_PAGE))
+    if can_next:
+        nav_row.append(KeyboardButton(BTN_YT_NEXT_PAGE))
+    if nav_row:
+        keyboard.append(nav_row)
+
+    keyboard.append([KeyboardButton(BTN_BACK)])
+
+    set_state(
+        chat_id,
+        "waiting_yt_selection",
+        videos=page_videos,
+        all_videos=all_videos,
+        page=page,
+        page_size=page_size,
+        batch_size=batch_size,
+        has_more=has_more,
+        source_query=source_query,
+        header=header,
+        two_columns=two_columns,
+    )
+    await message.reply_text(
+        res_text,
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+    )
 from core.yt_moderation import (
     MSG_BLOCKED_CHANNEL,
     MSG_BLOCKED_SEARCH,
@@ -132,7 +209,7 @@ async def handle_youtube_state(
         url = f"https://www.youtube.com/@{channel}/videos"
         await update.message.reply_text("⏳ در حال دریافت لیست ویدیوها...")
         try:
-            results = await async_search_yt_videos(url, 5)
+            results = await async_search_yt_videos_range(url, 1, _YT_CHANNEL_BATCH_SIZE)
         except Exception:
             await update.message.reply_text("❌ خطا در دریافت لیست ویدیوها. لطفاً دوباره تلاش کنید.")
             return
@@ -141,19 +218,17 @@ async def handle_youtube_state(
             await update.message.reply_text("❌ کانال پیدا نشد یا ویدیویی ندارد.")
             return
 
-        res_text = f"🎥 ۵ ویدیوی آخر کانال {channel}:\n\n"
-        keyboard = []
-
-        for i, vid in enumerate(results, 1):
-            res_text += f"{i}️⃣ {vid['title']}\n\n"
-            keyboard.append([KeyboardButton(f"📥 دانلود ویدیو {i}")])
-
-        keyboard.append([KeyboardButton(BTN_BACK)])
-
-        set_state(chat_id, "waiting_yt_selection", videos=results)
-        await update.message.reply_text(
-            res_text,
-            reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        await _send_yt_paginated_results(
+            update.message,
+            chat_id,
+            header=f"🎥 ویدیوهای اخیر کانال {channel}:",
+            source_query=url,
+            all_videos=results,
+            page=0,
+            page_size=5,
+            batch_size=_YT_CHANNEL_BATCH_SIZE,
+            has_more=len(results) >= _YT_CHANNEL_BATCH_SIZE,
+            two_columns=False,
         )
         return
 
@@ -163,7 +238,7 @@ async def handle_youtube_state(
             return
         await update.message.reply_text("⏳ در حال جستجو...")
         try:
-            results = await async_search_yt_videos(text, 10)
+            results = await async_search_yt_videos_range(text, 1, _YT_GLOBAL_BATCH_SIZE)
         except Exception:
             await update.message.reply_text("❌ خطا در جستجوی یوتیوب. لطفاً دوباره تلاش کنید.")
             return
@@ -172,22 +247,17 @@ async def handle_youtube_state(
             await update.message.reply_text("❌ نتیجه‌ای یافت نشد.")
             return
 
-        res_text = f"🌍 نتایج جستجو برای `{text}`:\n\n"
-        keyboard = []
-
-        for i, vid in enumerate(results, 1):
-            res_text += f"{i}️⃣ {vid['title']}\n\n"
-            if i % 2 != 0:
-                keyboard.append([KeyboardButton(f"📥 دانلود ویدیو {i}")])
-            else:
-                keyboard[-1].append(KeyboardButton(f"📥 دانلود ویدیو {i}"))
-
-        keyboard.append([KeyboardButton(BTN_BACK)])
-
-        set_state(chat_id, "waiting_yt_selection", videos=results)
-        await update.message.reply_text(
-            res_text,
-            reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        await _send_yt_paginated_results(
+            update.message,
+            chat_id,
+            header=f"🌍 نتایج جستجو برای `{text}`:",
+            source_query=text,
+            all_videos=results,
+            page=0,
+            page_size=10,
+            batch_size=_YT_GLOBAL_BATCH_SIZE,
+            has_more=len(results) >= _YT_GLOBAL_BATCH_SIZE,
+            two_columns=True,
         )
         return
 
@@ -212,7 +282,7 @@ async def handle_youtube_state(
         await update.message.reply_text("⏳ در حال جستجو در کانال...")
         search_query = f"{channel} {query}"
         try:
-            results = await async_search_yt_videos(search_query, 5)
+            results = await async_search_yt_videos_range(search_query, 1, _YT_CHANNEL_BATCH_SIZE)
         except Exception:
             await update.message.reply_text("❌ خطا در جستجوی کانال. لطفاً دوباره تلاش کنید.")
             return
@@ -221,27 +291,90 @@ async def handle_youtube_state(
             await update.message.reply_text("❌ نتیجه‌ای یافت نشد.")
             return
 
-        res_text = f"🔎 نتایج جستجو:\n\n"
-        keyboard = []
-
-        for i, vid in enumerate(results, 1):
-            res_text += f"{i}️⃣ {vid['title']}\n\n"
-            keyboard.append([KeyboardButton(f"📥 دانلود ویدیو {i}")])
-
-        keyboard.append([KeyboardButton(BTN_BACK)])
-
-        set_state(chat_id, "waiting_yt_selection", videos=results)
-        await update.message.reply_text(
-            res_text,
-            reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        await _send_yt_paginated_results(
+            update.message,
+            chat_id,
+            header=f"🔎 نتایج جستجو در کانال {channel}:",
+            source_query=search_query,
+            all_videos=results,
+            page=0,
+            page_size=5,
+            batch_size=_YT_CHANNEL_BATCH_SIZE,
+            has_more=len(results) >= _YT_CHANNEL_BATCH_SIZE,
+            two_columns=False,
         )
         return
 
     elif step == "waiting_yt_selection":
+        if text in (BTN_YT_NEXT_PAGE, BTN_YT_PREV_PAGE):
+            all_videos = list(state_data.get("all_videos") or state_data.get("videos") or [])
+            page = int(state_data.get("page", 0) or 0)
+            page_size = max(1, int(state_data.get("page_size", 10) or 10))
+            batch_size = max(page_size, int(state_data.get("batch_size", _YT_GLOBAL_BATCH_SIZE) or _YT_GLOBAL_BATCH_SIZE))
+            has_more = bool(state_data.get("has_more", False))
+            source_query = state_data.get("source_query") or ""
+            header = state_data.get("header") or "🎥 نتایج:"
+            two_columns = bool(state_data.get("two_columns", page_size >= 10))
+
+            if text == BTN_YT_PREV_PAGE:
+                if page <= 0:
+                    await update.message.reply_text("ℹ️ شما در صفحه اول هستید.")
+                    return
+                await _send_yt_paginated_results(
+                    update.message,
+                    chat_id,
+                    header=header,
+                    source_query=source_query,
+                    all_videos=all_videos,
+                    page=page - 1,
+                    page_size=page_size,
+                    batch_size=batch_size,
+                    has_more=has_more,
+                    two_columns=two_columns,
+                )
+                return
+
+            # Next page
+            target_page = page + 1
+            needed_count = (target_page + 1) * page_size
+            if len(all_videos) < needed_count and has_more and source_query and len(all_videos) < _YT_MAX_PAGINATED_ITEMS:
+                await update.message.reply_text("⏳ در حال دریافت صفحه بعدی...")
+                next_start = len(all_videos) + 1
+                next_end = min(_YT_MAX_PAGINATED_ITEMS, next_start + batch_size - 1)
+                try:
+                    more = await async_search_yt_videos_range(source_query, next_start, next_end)
+                except Exception:
+                    await update.message.reply_text("❌ خطا در دریافت نتایج بیشتر. لطفاً دوباره تلاش کنید.")
+                    return
+                existing_urls = {v.get("url") for v in all_videos}
+                added = [v for v in (more or []) if v.get("url") not in existing_urls]
+                all_videos.extend(added)
+                has_more = bool(more) and len(more) >= (next_end - next_start + 1) and len(all_videos) < _YT_MAX_PAGINATED_ITEMS
+
+            if target_page * page_size >= len(all_videos):
+                await update.message.reply_text("ℹ️ نتیجه بیشتری برای نمایش وجود ندارد.")
+                return
+
+            await _send_yt_paginated_results(
+                update.message,
+                chat_id,
+                header=header,
+                source_query=source_query,
+                all_videos=all_videos,
+                page=target_page,
+                page_size=page_size,
+                batch_size=batch_size,
+                has_more=has_more,
+                two_columns=two_columns,
+            )
+            return
+
         if text.startswith("📥 دانلود ویدیو "):
             if not await check_user_limit(chat_id):
+                free_lim = get_limit("youtube_download", 0)
+                vip_lim = get_limit("youtube_download", 1)
                 await update.message.reply_text(
-                    "❌ محدودیت دانلود روزانه شما ($ 1 $ ویدیو برای عادی، $ 20 $ ویدیو برای VIP) به پایان رسیده است."
+                    f"❌ محدودیت دانلود روزانه شما ($ {free_lim} $ ویدیو برای عادی، $ {vip_lim} $ ویدیو برای VIP) به پایان رسیده است."
                 )
                 return
 

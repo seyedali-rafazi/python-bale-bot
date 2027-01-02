@@ -1292,6 +1292,86 @@ def _parse_yt_search_stdout(stdout_text: str, max_results: int) -> list[dict]:
     return results[:max_results]
 
 
+async def async_search_yt_videos_range(
+    query: str,
+    start: int = 1,
+    end: int = 25,
+) -> list[dict]:
+    """
+    Async paginated YouTube search / channel video listing for items [start..end] (1-indexed).
+    Uses --flat-playlist + --playlist-start/--playlist-end with 15-min cache and singleflight dedup.
+    """
+    import hashlib
+    from services.cache_service import cache_get, cache_set
+
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return []
+
+    start_idx = max(1, int(start))
+    end_idx = max(start_idx, int(end))
+    expected_count = end_idx - start_idx + 1
+
+    q_hash = hashlib.md5(
+        f"{clean_q.lower()}:{start_idx}:{end_idx}".encode("utf-8")
+    ).hexdigest()[:16]
+    cache_key = f"yt_search_rng:{q_hash}"
+    cached = await cache_get(cache_key)
+    if isinstance(cached, list) and cached:
+        return cached
+
+    existing = _inflight_search.get(cache_key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+
+    async def _search() -> list[dict]:
+        is_url = clean_q.startswith("http")
+        search_query = clean_q if is_url else f"ytsearch{end_idx}:{clean_q}"
+        cmd = get_base_search_cmd()
+        cmd.extend(
+            [
+                "--flat-playlist",
+                "--playlist-start",
+                str(start_idx),
+                "--playlist-end",
+                str(end_idx),
+                "--print",
+                "%(title)s|||%(id)s",
+                "--skip-download",
+                search_query,
+            ]
+        )
+
+        try:
+            async with _YTDLP_INFO_SEMAPHORE:
+                rc, out, err = await _run_async_subprocess(cmd, timeout_sec=45.0)
+            if rc != 0:
+                logger.warning("Error searching YT range [%d..%d]: %s", start_idx, end_idx, err[:250])
+                return []
+            results = _parse_yt_search_stdout(out, expected_count)
+            if results:
+                await cache_set(cache_key, results, ttl_sec=900)
+            return results
+        except Exception as e:
+            logger.warning("Error searching YT range [%d..%d]: %s", start_idx, end_idx, e)
+            return []
+
+    task = asyncio.create_task(_search())
+    _inflight_search[cache_key] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _inflight_search.get(cache_key) is done_task:
+            _inflight_search.pop(cache_key, None)
+        if not done_task.cancelled():
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
+
+
 async def async_search_yt_videos(query: str, max_results: int = 5) -> list[dict]:
     """Async YouTube search with semaphore, shielded singleflight dedup, and 15-min cache."""
     import hashlib
