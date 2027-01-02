@@ -6,7 +6,13 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
 from core.state_manager import set_state
-from core.database import get_kaggle_downloads, is_vip, KAGGLE_LIMIT_FREE, KAGGLE_LIMIT_VIP
+from core.database import (
+    get_kaggle_downloads,
+    is_vip,
+    log_upload_failed,
+    KAGGLE_LIMIT_FREE,
+    KAGGLE_LIMIT_VIP,
+)
 from handlers.ensure_membership import ensure_membership
 from handlers.states.state_kaggle import kaggle_callback_data
 from handlers.utils import escape_markdown
@@ -114,6 +120,7 @@ async def btn_kaggle_popular_req(update: Update, context: ContextTypes.DEFAULT_T
         )
     except Exception as e:
         logger.exception("Kaggle popular fetch failed")
+        await log_upload_failed("kaggle", user_id)
         await msg.edit_text("❌ خطا در ارتباط با سرور کاگل. لطفاً دوباره تلاش کنید.")
 
 

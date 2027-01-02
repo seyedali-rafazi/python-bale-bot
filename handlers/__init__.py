@@ -115,6 +115,8 @@ from core.admin import (
     cmd_messageuser,
     cmd_reset_limits,
     cmd_toggle_yt,
+    cmd_toggle_force_join,
+    cmd_clean_disk,
     cmd_resetuser,
     cmd_addvip_all,
     cmd_addcloud,
@@ -158,6 +160,10 @@ from .menus.cloud import (
     btn_cloud_files,
     btn_cloud_storage_menu,
 )
+from handlers.ensure_membership import (
+    RECHECK_MEMBERSHIP_CALLBACK,
+    handle_recheck_membership_callback,
+)
 from handlers.states.state_cloud import (
     start_cloud_upload,
     handle_cloud_file_upload,
@@ -176,6 +182,8 @@ def register_all_handlers(application):
     application.add_handler(CommandHandler("messageuser", cmd_messageuser))
     application.add_handler(CommandHandler("resetlimits", cmd_reset_limits))
     application.add_handler(CommandHandler("limit_yt", cmd_toggle_yt))
+    application.add_handler(CommandHandler("forcejoin", cmd_toggle_force_join))
+    application.add_handler(CommandHandler("cleandisk", cmd_clean_disk))
     application.add_handler(CommandHandler("resetuser", cmd_resetuser))
     application.add_handler(CommandHandler("addvipall", cmd_addvip_all))
     application.add_handler(CommandHandler("addcloud", cmd_addcloud))
@@ -423,6 +431,12 @@ def register_all_handlers(application):
     )
     application.add_handler(
         CallbackQueryHandler(handle_admin_callback, pattern=r"^adm_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handle_recheck_membership_callback,
+            pattern=f"^{RECHECK_MEMBERSHIP_CALLBACK}$",
+        )
     )
 
     # هندلرهای پرداخت (فقط یک‌بار)

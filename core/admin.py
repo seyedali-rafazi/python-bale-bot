@@ -777,6 +777,86 @@ async def cmd_toggle_yt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"وضعیت دانلودر یوتیوب: {status_text}")
 
 
+async def cmd_toggle_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = str(update.effective_chat.id)
+    if not is_admin_id(chat_id):
+        return
+
+    from handlers.ensure_membership import (
+        FORCE_JOIN_SETTING_KEY,
+        get_membership_circuit_status,
+        reset_membership_circuit,
+    )
+
+    current_status = str(await get_setting(FORCE_JOIN_SETTING_KEY, "1")).strip()
+    arg = (context.args[0].strip().lower() if context.args else "")
+
+    if arg in ("status", "info"):
+        new_status = current_status
+    elif arg in ("on", "1", "enable", "true"):
+        new_status = "1"
+        await set_setting(FORCE_JOIN_SETTING_KEY, new_status)
+        reset_membership_circuit()
+    elif arg in ("off", "0", "disable", "false"):
+        new_status = "0"
+        await set_setting(FORCE_JOIN_SETTING_KEY, new_status)
+    else:
+        new_status = "0" if current_status != "0" else "1"
+        await set_setting(FORCE_JOIN_SETTING_KEY, new_status)
+        if new_status == "1":
+            reset_membership_circuit()
+
+    cb = get_membership_circuit_status()
+    status_text = "فعال ✅" if new_status != "0" else "غیرفعال ❌"
+    cb_note = (
+        f"\n⚡ مدار اختلال بله فعلاً باز است ({cb['remaining_sec']} ثانیه باقی‌مانده)."
+        if cb["open"]
+        else ""
+    )
+    await update.message.reply_text(
+        f"📢 وضعیت عضویت اجباری کانال: {status_text}{cb_note}\n"
+        f"(استفاده: `/forcejoin` یا `/forcejoin on|off|status`)"
+    )
+
+
+async def cmd_clean_disk(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = str(update.effective_chat.id)
+    if not is_admin_id(chat_id):
+        return
+
+    from core.disk_guard import (
+        ACTIVE_FILE_MIN_AGE_SEC,
+        DOWNLOAD_CLEANUP_DIRS,
+        cleanup_downloads_sync,
+        get_disk_usage_snapshot,
+    )
+
+    # Default: delete inactive temp files older than 5 minutes; optional arg: minutes (e.g. /cleandisk 0)
+    max_age_sec = ACTIVE_FILE_MIN_AGE_SEC
+    if context.args:
+        try:
+            mins = max(0, int(context.args[0]))
+            max_age_sec = mins * 60
+        except ValueError:
+            pass
+
+    scanned, deleted, errors, freed_bytes, skipped_active = await asyncio.to_thread(
+        cleanup_downloads_sync,
+        DOWNLOAD_CLEANUP_DIRS,
+        max_age_sec,
+        protect_active=True,
+    )
+    snap = get_disk_usage_snapshot()
+    freed_mb = freed_bytes / (1024 * 1024)
+    await update.message.reply_text(
+        f"🧹 **پاک‌سازی فایل‌های موقت انجام شد**\n\n"
+        f"🗑 حذف‌شده: {deleted} فایل ({freed_mb:.1f} MB آزاد شد)\n"
+        f"🛡 محافظت‌شده (در حال اجرا): {skipped_active} فایل\n"
+        f"📂 بررسی‌شده: {scanned} فایل | خطا: {errors}\n"
+        f"💾 فضای آزاد SSD: {snap['free_gb']:.2f} / {snap['total_gb']:.1f} GB ({100 - snap['used_pct']:.1f}% آزاد)"
+    )
+
+
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     if not is_admin_id(chat_id):

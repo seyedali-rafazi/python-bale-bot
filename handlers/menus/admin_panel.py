@@ -62,7 +62,18 @@ from core.database.yt_blacklist import (
     remove_channel_blacklist,
 )
 from core.state_manager import clear_state, set_state
+from core.disk_guard import (
+    ACTIVE_FILE_MIN_AGE_SEC,
+    DOWNLOAD_CLEANUP_DIRS,
+    cleanup_downloads_sync,
+    get_disk_usage_snapshot,
+)
 from core.task_utils import cancel_tracked_task_by_id, get_active_tasks_snapshot
+from handlers.ensure_membership import (
+    FORCE_JOIN_SETTING_KEY,
+    get_membership_circuit_status,
+    reset_membership_circuit,
+)
 from handlers.utils import safe_answer_query
 from services.hourly_monitoring import send_hourly_monitoring_report
 
@@ -191,15 +202,21 @@ def _back_home_row(extra: list[InlineKeyboardButton] | None = None) -> list[Inli
 
 
 async def _render_home(query) -> None:
-    total_users, vip_users, blocked_users, yt_enabled = await asyncio.gather(
+    total_users, vip_users, blocked_users, yt_enabled, fj_enabled = await asyncio.gather(
         get_total_users(),
         get_total_vip_users(),
         count_blocked_users(),
         get_setting("youtube_enabled", "1"),
+        get_setting(FORCE_JOIN_SETTING_KEY, "1"),
     )
     snap = get_active_tasks_snapshot(limit=5)
+    disk = get_disk_usage_snapshot()
     bcast = get_broadcast_status()
+    cb = get_membership_circuit_status()
     yt_badge = "فعال ✅" if yt_enabled != "0" else "غیرفعال ❌"
+    fj_badge = "فعال ✅" if fj_enabled != "0" else "غیرفعال ❌"
+    if fj_enabled != "0" and cb["open"]:
+        fj_badge += f" (بایپس اختلال {cb['remaining_sec']}s ⚡)"
     bcast_badge = (
         f"در حال ارسال ({bcast['processed']:,}/{bcast['total']:,})"
         if bcast["running"]
@@ -211,6 +228,8 @@ async def _render_home(query) -> None:
         "━━━━━━━━━━━━━━━━━━\n"
         f"👥 کل: <b>{total_users:,}</b> | 💎 VIP: <b>{vip_users:,}</b> | 🚫 بلاک: <b>{blocked_users:,}</b>\n"
         f"📺 دانلودر یوتیوب: <b>{yt_badge}</b>\n"
+        f"📢 عضویت اجباری کانال: <b>{fj_badge}</b>\n"
+        f"💾 فضای SSD آزاد: <b>{disk['free_gb']:.1f} / {disk['total_gb']:.1f} GB</b> ({disk['used_pct']:.0f}% پر)\n"
         f"⚙️ کارهای زنده در صف: <b>{snap['total']}</b> "
         f"(آپلود حجیم: {snap['upload_slots_in_use']}/{snap['upload_slots_max']})\n"
         f"📢 ارسال همگانی: <b>{bcast_badge}</b>\n"
@@ -582,16 +601,30 @@ async def _render_cloud_tools(query) -> None:
 
 
 async def _render_limits_tools(query) -> None:
-    yt_enabled = await get_setting("youtube_enabled", "1")
+    yt_enabled, fj_enabled = await asyncio.gather(
+        get_setting("youtube_enabled", "1"),
+        get_setting(FORCE_JOIN_SETTING_KEY, "1"),
+    )
+    cb = get_membership_circuit_status()
     yt_label = "فعال ✅ (کلیک برای غیرفعال‌سازی)" if yt_enabled != "0" else "غیرفعال ❌ (کلیک برای فعال‌سازی)"
+    fj_label = "فعال ✅ (کلیک برای غیرفعال‌سازی)" if fj_enabled != "0" else "غیرفعال ❌ (کلیک برای فعال‌سازی)"
+    cb_line = (
+        f"\n⚡ مدار اختلال بله: <b>باز ({cb['remaining_sec']} ثانیه)</b>"
+        if cb["open"]
+        else ""
+    )
     text = (
-        "🔒 <b>محدودیت‌ها و وضعیت یوتیوب</b>\n"
+        "🔒 <b>محدودیت‌ها، یوتیوب و عضویت اجباری</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        f"📺 دانلودر یوتیوب: <b>{'فعال ✅' if yt_enabled != '0' else 'غیرفعال ❌'}</b>"
+        f"📺 دانلودر یوتیوب: <b>{'فعال ✅' if yt_enabled != '0' else 'غیرفعال ❌'}</b>\n"
+        f"📢 عضویت اجباری کانال: <b>{'فعال ✅' if fj_enabled != '0' else 'غیرفعال ❌'}</b>"
+        f"{cb_line}"
     )
     markup = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(f"📺 یوتیوب: {yt_label}", callback_data="adm_toggle_yt")],
+            [InlineKeyboardButton(f"📢 عضویت اجباری: {fj_label}", callback_data="adm_toggle_force_join")],
+            [InlineKeyboardButton("🧹 پاک‌سازی ایمن فایل‌های موقت SSD", callback_data="adm_clean_disk")],
             [InlineKeyboardButton("🔄 ریست محدودیت یک کاربر (/resetuser)", callback_data="adm_resetuser_ask")],
             [InlineKeyboardButton("♻️ ریست محدودیت همه کاربران (/resetlimits)", callback_data="adm_resetall_ask")],
             _back_home_row(),
@@ -1074,6 +1107,43 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         new_val = "0" if cur == "1" else "1"
         await set_setting("youtube_enabled", new_val)
         await _render_limits_tools(query)
+        return
+
+    if data == "adm_toggle_force_join":
+        cur = str(await get_setting(FORCE_JOIN_SETTING_KEY, "1")).strip()
+        new_val = "0" if cur != "0" else "1"
+        await set_setting(FORCE_JOIN_SETTING_KEY, new_val)
+        if new_val == "1":
+            reset_membership_circuit()
+        await _render_limits_tools(query)
+        return
+
+    if data == "adm_clean_disk":
+        scanned, deleted, errors, freed_bytes, skipped_active = await asyncio.to_thread(
+            cleanup_downloads_sync,
+            DOWNLOAD_CLEANUP_DIRS,
+            ACTIVE_FILE_MIN_AGE_SEC,
+            protect_active=True,
+        )
+        disk = get_disk_usage_snapshot()
+        freed_mb = freed_bytes / (1024 * 1024)
+        await _edit_or_send(
+            query,
+            (
+                "🧹 <b>پاک‌سازی ایمن SSD انجام شد</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"🗑 حذف‌شده: <b>{deleted}</b> فایل (<b>{freed_mb:.1f} MB</b> آزاد شد)\n"
+                f"🛡 محافظت‌شده (در حال اجرا): <b>{skipped_active}</b> فایل\n"
+                f"📂 بررسی‌شده: {scanned} | خطا: {errors}\n"
+                f"💾 فضای آزاد SSD: <b>{disk['free_gb']:.2f} / {disk['total_gb']:.1f} GB</b>"
+            ),
+            InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔙 محدودیت‌ها", callback_data="adm_limits_tools")],
+                    _back_home_row(),
+                ]
+            ),
+        )
         return
 
     if data == "adm_resetuser_ask":

@@ -13,7 +13,12 @@ from core.database import (
     log_user_active,
     log_upload_success,
 )
-from handlers.ensure_membership import CHANNEL_URL, ensure_membership, is_user_channel_member
+from handlers.ensure_membership import (
+    CHANNEL_URL,
+    build_membership_keyboard,
+    ensure_membership,
+    is_user_channel_member,
+)
 from handlers.utils import escape_markdown
 from services.cache_service import cache_get, cache_set
 
@@ -50,10 +55,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # بررسی جوین اجباری
     is_member = await check_membership(context.bot, chat_id)
     if not is_member:
-        keyboard = [[InlineKeyboardButton("📢 عضویت در کانال", url=CHANNEL_URL)]]
         await msg.reply_text(
-            "🛑 برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید.\nپس از عضویت مجدداً /start را ارسال کنید.",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            "🛑 برای استفاده از ربات، ابتدا باید در کانال ما عضو شوید.\n"
+            "پس از عضویت، دکمه «🔄 عضو شدم / بررسی مجدد» را بزنید یا مجدداً /start را ارسال کنید.",
+            reply_markup=build_membership_keyboard(),
         )
         return
 

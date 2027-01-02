@@ -126,85 +126,23 @@ async def ignore_old_updates(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # CLEANUP
 # =========================================================
 
-DOWNLOAD_CLEANUP_DIRS = [
-    "downloads",
-    "ig_downloads",
-    "tg_downloads",
-    "kaggle_temp",
-    "x_downloads",
-    "reddit_downloads",
-    "sc_downloads",
-]
+from core.disk_guard import (
+    DOWNLOAD_CLEANUP_DIRS,
+    DOWNLOAD_CLEANUP_INTERVAL_SEC,
+    DOWNLOAD_MAX_AGE_SEC,
+    cleanup_downloads_sync,
+    ensure_disk_space_for_download,
+)
 
 
 def _cleanup_old_downloads_sync(
     target_dirs: list[str],
-    max_age_sec: int = 7200,
+    max_age_sec: int = DOWNLOAD_MAX_AGE_SEC,
 ) -> tuple[int, int, int]:
-    now = time.time()
-    total_scanned = 0
-    total_deleted = 0
-    total_errors = 0
-
-    for directory in target_dirs:
-        if not os.path.exists(directory):
-            continue
-
-        try:
-            base_real = os.path.realpath(directory)
-        except Exception as e:
-            logger.warning("Could not resolve base path %s: %s", directory, e)
-            continue
-
-        is_kaggle_temp = os.path.basename(base_real) == "kaggle_temp"
-        dir_mtimes: dict[str, float] = {}
-        if is_kaggle_temp:
-            for r, _dirs, _files in os.walk(directory):
-                if os.path.realpath(r) != base_real:
-                    try:
-                        dir_mtimes[r] = os.stat(r, follow_symlinks=False).st_mtime
-                    except OSError:
-                        pass
-
-        for root, dirs, files in os.walk(directory, topdown=False):
-            orig_root_mtime = dir_mtimes.get(root, now)
-
-            for f in files:
-                file_path = os.path.join(root, f)
-                total_scanned += 1
-
-                try:
-                    # Guard against symlink path traversal outside allowed root
-                    file_real = os.path.realpath(file_path)
-                    if not (file_real == base_real or file_real.startswith(base_real + os.sep)):
-                        logger.warning("Skipping file outside allowed directory root: %s", file_path)
-                        continue
-
-                    # Protect newly created or active downloads
-                    st = os.stat(file_path, follow_symlinks=False)
-                    if st.st_mtime < now - max_age_sec:
-                        os.remove(file_path)
-                        total_deleted += 1
-                except FileNotFoundError:
-                    # Concurrently removed by another process or handler
-                    pass
-                except PermissionError:
-                    total_errors += 1
-                    logger.debug("Permission error when removing expired file: %s", file_path)
-                except Exception as e:
-                    total_errors += 1
-                    logger.debug("Failed to remove file %s: %s", file_path, e)
-
-            if is_kaggle_temp:
-                root_real = os.path.realpath(root)
-                if root_real != base_real:
-                    try:
-                        if not os.listdir(root) and orig_root_mtime < now - max_age_sec:
-                            os.rmdir(root)
-                    except OSError:
-                        pass
-
-    return total_scanned, total_deleted, total_errors
+    scanned, deleted, errors, _freed, _skipped = cleanup_downloads_sync(
+        target_dirs, max_age_sec, protect_active=True
+    )
+    return scanned, deleted, errors
 
 
 async def cleanup_old_downloads(
@@ -212,16 +150,32 @@ async def cleanup_old_downloads(
     directories: list[str] | None = None,
 ):
     target_dirs = directories or DOWNLOAD_CLEANUP_DIRS
-    total_scanned, total_deleted, total_errors = await asyncio.to_thread(
-        _cleanup_old_downloads_sync, target_dirs, 7200
-    )
-
-    logger.info(
-        "🧹 Download cleanup finished: scanned=%d, deleted=%d, errors=%d",
+    (
         total_scanned,
         total_deleted,
         total_errors,
+        freed_bytes,
+        skipped_active,
+    ) = await asyncio.to_thread(
+        cleanup_downloads_sync, target_dirs, DOWNLOAD_MAX_AGE_SEC, protect_active=True
     )
+
+    logger.info(
+        "🧹 Download cleanup finished: scanned=%d, deleted=%d (%.1f MB freed), skipped_active=%d, errors=%d",
+        total_scanned,
+        total_deleted,
+        freed_bytes / (1024 * 1024),
+        skipped_active,
+        total_errors,
+    )
+
+    # Only check SSD guard during scheduled runs (not targeted directory unit tests)
+    if directories is None:
+        try:
+            bot = context.bot if context is not None else None
+            await ensure_disk_space_for_download(bot=bot)
+        except Exception:
+            logger.exception("Disk space check failed during periodic cleanup")
 
 
 # =========================================================
@@ -421,7 +375,7 @@ def main():
     if application.job_queue:
         application.job_queue.run_repeating(
             cleanup_old_downloads,
-            interval=7200,
+            interval=DOWNLOAD_CLEANUP_INTERVAL_SEC,
             first=30,
         )
         application.job_queue.run_repeating(

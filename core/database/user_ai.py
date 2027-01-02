@@ -38,12 +38,14 @@ async def can_user_ask_ai(user_id: str) -> tuple[bool, int, int]:
 
 
 async def increment_ai_question(user_id: str) -> int:
+    # Do NOT pass monitor_section here: quota is reserved before calling the AI API,
+    # and monitoring success/failure is logged in handlers/states/state_ai.py once the
+    # AI response actually succeeds or fails.
     return await increment_period_usage(
         user_id,
         "ai_chat_count",
         "ai_chat_date",
         get_tehran_today(),
-        monitor_section="ai_chat",
         cache_service="ai_chat",
     )
 

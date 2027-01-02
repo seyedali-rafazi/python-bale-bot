@@ -1,25 +1,37 @@
 # services/kaggle.py
 """
-Kaggle API service.
+Kaggle API service using Kaggle REST API v1 directly via `primp`.
 
-Authentication: uses the KAGGLE_API_TOKEN environment variable (new token format).
-All blocking Kaggle SDK calls are wrapped in asyncio.to_thread() to avoid
-blocking the event loop.
+Benefits over the legacy `kaggle` Python SDK:
+  - Supports both the new `KAGGLE_API_TOKEN` (`KGAT_...` Bearer token) and legacy
+    `KAGGLE_USERNAME` + `KAGGLE_KEY` (Basic auth) without SDK version mismatches.
+  - Native SOCKS5/HTTP proxy support (`KAGGLE_PROXY` / `PROXY`, e.g. Cloudflare WARP)
+    with automatic fallback when Kaggle or `storage.googleapis.com` is geo-blocked.
+  - Streams dataset ZIP archives directly to disk with zip-slip path validation.
 """
 
+from __future__ import annotations
+
 import asyncio
+import base64
+from dataclasses import dataclass
+import logging
 import os
+from pathlib import Path
 import shutil
 import threading
-import zipfile
-import uuid
-import logging
-from pathlib import Path
 from typing import List, Tuple
+import urllib.parse
+import uuid
+import zipfile
+
+from dotenv import load_dotenv
+import primp
 
 from core.state_manager import StateCache
 from services.zip_utils import _is_incompressible
 
+load_dotenv()
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -27,59 +39,192 @@ logger = logging.getLogger(__name__)
 # ──────────────────────────────────────────────────────────────────────────────
 MAX_PART_BYTES = 49 * 1024 * 1024  # 49 MB per part (leave 1 MB margin for Bale)
 KAGGLE_TEMP_BASE = "kaggle_temp"
+KAGGLE_API_BASE = "https://www.kaggle.com/api/v1"
+KAGGLE_MAX_DOWNLOAD_BYTES = int(
+    os.getenv("KAGGLE_MAX_DOWNLOAD_BYTES", str(1024 * 1024 * 1024))
+)  # 1 GB safety cap
 
-_kaggle_api = None
-_kaggle_token = None
-_kaggle_api_lock = threading.Lock()
 _kaggle_search_cache = StateCache(max_capacity=200, default_ttl=600.0)
-_KAGGLE_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(max(1, int(os.getenv("KAGGLE_MAX_CONCURRENT", "2"))))
+_KAGGLE_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(
+    max(1, int(os.getenv("KAGGLE_MAX_CONCURRENT", "2")))
+)
 _inflight_kaggle_search: dict[str, asyncio.Task] = {}
 
+_prefer_kaggle_proxy: bool = bool(os.getenv("KAGGLE_PROXY", "").strip())
+_proxy_lock = threading.Lock()
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Internal: build authenticated API object
-# ──────────────────────────────────────────────────────────────────────────────
-def _get_api():
-    """Return a cached authenticated KaggleApiExtended instance."""
-    global _kaggle_api, _kaggle_token
-    token = os.getenv("KAGGLE_API_TOKEN", "")
-    if not token:
-        raise RuntimeError("KAGGLE_API_TOKEN is not set in the environment.")
 
-    with _kaggle_api_lock:
-        if _kaggle_api is not None and _kaggle_token == token:
-            return _kaggle_api
+@dataclass
+class KaggleDataset:
+    ref: str
+    title: str
+    totalBytes: int | None = None
 
-        # The new token format (KGAT_…) is set via the env var directly.
-        os.environ["KAGGLE_API_TOKEN"] = token
 
+def _get_kaggle_proxy() -> str | None:
+    proxy = (
+        os.getenv("KAGGLE_PROXY")
+        or os.getenv("PROXY")
+        or os.getenv("HTTPS_PROXY")
+        or os.getenv("HTTP_PROXY")
+        or ""
+    ).strip()
+    return proxy or None
+
+
+def _build_auth_headers() -> dict[str, str]:
+    """Build Authorization header from KAGGLE_API_TOKEN (Bearer) or KAGGLE_USERNAME/KEY (Basic)."""
+    token = (os.getenv("KAGGLE_API_TOKEN") or "").strip()
+    if token:
+        return {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+
+    username = (os.getenv("KAGGLE_USERNAME") or "").strip()
+    key = (os.getenv("KAGGLE_KEY") or "").strip()
+    if username and key:
+        encoded = base64.b64encode(f"{username}:{key}".encode("utf-8")).decode("ascii")
+        return {
+            "Authorization": f"Basic {encoded}",
+            "Accept": "application/json",
+        }
+
+    raise RuntimeError(
+        "Kaggle credentials not configured: set KAGGLE_API_TOKEN (or KAGGLE_USERNAME + KAGGLE_KEY)."
+    )
+
+
+def _make_client(proxy: str | None, timeout_sec: float, *, follow_redirects: bool = True) -> primp.Client:
+    kwargs: dict = {
+        "timeout": timeout_sec,
+        "follow_redirects": follow_redirects,
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    return primp.Client(**kwargs)
+
+
+def _request_with_proxy_fallback(
+    url: str,
+    *,
+    params: dict | None = None,
+    headers: dict | None = None,
+    timeout_sec: float = 20.0,
+    follow_redirects: bool = True,
+    stream: bool = False,
+):
+    """Execute a GET request with automatic proxy fallback on geo-block (403) or network/TLS errors."""
+    global _prefer_kaggle_proxy
+    proxy = _get_kaggle_proxy()
+
+    def _call(use_proxy: bool):
+        client = _make_client(
+            proxy if use_proxy else None,
+            timeout_sec=timeout_sec,
+            follow_redirects=follow_redirects,
+        )
+        return client.get(
+            url,
+            params=params,
+            headers=headers,
+            timeout=timeout_sec,
+            stream=stream,
+        )
+
+    if _prefer_kaggle_proxy and proxy:
         try:
-            # kaggle SDK < 1.7 used KaggleApiExtended
-            from kaggle.api.kaggle_api_extended import KaggleApiExtended  # type: ignore
-            api = KaggleApiExtended()
-        except ImportError:
-            # kaggle SDK >= 1.7 renamed the class to KaggleApi
-            from kaggle.api.kaggle_api_extended import KaggleApi  # type: ignore
-            api = KaggleApi()
-        api.authenticate()
-        _kaggle_api = api
-        _kaggle_token = token
-        return api
+            resp = _call(True)
+            if resp.status_code != 403:
+                return resp
+            logger.warning("[Kaggle] Proxy returned 403 for %s; trying direct", url)
+        except Exception as exc:
+            logger.warning("[Kaggle] Proxy request failed (%s: %s); trying direct", type(exc).__name__, exc)
+        return _call(False)
+
+    try:
+        resp = _call(False)
+        if resp.status_code == 403 and proxy:
+            logger.warning("[Kaggle] Direct request returned 403; retrying via proxy %s", proxy)
+            try:
+                p_resp = _call(True)
+                if p_resp.status_code != 403:
+                    with _proxy_lock:
+                        _prefer_kaggle_proxy = True
+                return p_resp
+            except Exception as p_exc:
+                logger.warning("[Kaggle] Proxy retry after 403 failed (%s: %s)", type(p_exc).__name__, p_exc)
+        return resp
+    except Exception as exc:
+        if proxy:
+            logger.warning(
+                "[Kaggle] Direct request error (%s: %s); retrying via proxy %s",
+                type(exc).__name__,
+                exc,
+                proxy,
+            )
+            p_resp = _call(True)
+            if p_resp.status_code < 400:
+                with _proxy_lock:
+                    _prefer_kaggle_proxy = True
+            return p_resp
+        raise
+
+
+def _parse_dataset_items(raw_items: list, max_results: int) -> list[KaggleDataset]:
+    out: list[KaggleDataset] = []
+    for item in raw_items[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        ref = str(item.get("ref") or "").strip()
+        if not ref:
+            continue
+        title = str(item.get("title") or ref).strip() or ref
+        total_bytes = item.get("totalBytes")
+        if total_bytes is not None:
+            try:
+                total_bytes = int(total_bytes)
+            except (TypeError, ValueError):
+                total_bytes = None
+        out.append(KaggleDataset(ref=ref, title=title, totalBytes=total_bytes))
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Search
 # ──────────────────────────────────────────────────────────────────────────────
-def _search_datasets_sync(query: str, max_results: int = 8) -> list:
-    api = _get_api()
-    results = api.dataset_list(search=query)
-    return list(results)[:max_results]
+def _list_datasets_sync(params: dict, max_results: int = 8) -> list[KaggleDataset]:
+    headers = _build_auth_headers()
+    url = f"{KAGGLE_API_BASE}/datasets/list"
+    resp = _request_with_proxy_fallback(
+        url,
+        params=params,
+        headers=headers,
+        timeout_sec=20.0,
+    )
+    if resp.status_code == 401:
+        raise RuntimeError("Kaggle API authentication failed (401 Unauthorized). Check KAGGLE_API_TOKEN.")
+    if resp.status_code != 200:
+        raise RuntimeError(f"Kaggle API returned HTTP {resp.status_code}: {(resp.text or '')[:200]}")
+
+    data = resp.json()
+    if not isinstance(data, list):
+        raise RuntimeError(f"Unexpected Kaggle API response type: {type(data).__name__}")
+    return _parse_dataset_items(data, max_results)
 
 
-def _list_popular_datasets_sync(max_results: int = 8) -> list:
-    api = _get_api()
-    results = api.dataset_list(sort_by="votes")
-    return list(results)[:max_results]
+def _search_datasets_sync(query: str, max_results: int = 8) -> list[KaggleDataset]:
+    return _list_datasets_sync(
+        {"search": query, "page": "1", "sortBy": "hottest"},
+        max_results=max_results,
+    )
+
+
+def _list_popular_datasets_sync(max_results: int = 8) -> list[KaggleDataset]:
+    return _list_datasets_sync(
+        {"sortBy": "votes", "page": "1"},
+        max_results=max_results,
+    )
 
 
 def _make_kaggle_cleanup(cache_key: str):
@@ -94,7 +239,7 @@ def _make_kaggle_cleanup(cache_key: str):
     return _cleanup
 
 
-async def search_datasets(query: str, max_results: int = 8) -> list:
+async def search_datasets(query: str, max_results: int = 8) -> list[KaggleDataset]:
     """Async wrapper: search Kaggle datasets by keyword with 10-min L1 cache and singleflight dedup."""
     cache_key = f"s:{max_results}:{(query or '').strip().lower()}"
     cached = _kaggle_search_cache.get(cache_key)
@@ -120,7 +265,7 @@ async def search_datasets(query: str, max_results: int = 8) -> list:
     return await asyncio.shield(task)
 
 
-async def list_popular_datasets(max_results: int = 8) -> list:
+async def list_popular_datasets(max_results: int = 8) -> list[KaggleDataset]:
     """Async wrapper: list most-voted datasets with 10-min L1 cache and singleflight dedup."""
     cache_key = f"pop:{max_results}"
     cached = _kaggle_search_cache.get(cache_key)
@@ -175,15 +320,101 @@ def dataset_ref(dataset) -> str:
 # ──────────────────────────────────────────────────────────────────────────────
 # Download
 # ──────────────────────────────────────────────────────────────────────────────
+def _safe_extract_zip(zip_path: str, dest_dir: str) -> None:
+    """Extract ZIP archive safely, blocking path-traversal entries."""
+    dest_root = Path(dest_dir).resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target_path = (dest_root / member.filename).resolve()
+            if not str(target_path).startswith(str(dest_root)):
+                raise RuntimeError(f"Unsafe ZIP entry path: {member.filename}")
+        zf.extractall(dest_root)
+
+
 def _download_dataset_sync(ref: str, dest_dir: str) -> str:
     """
-    Downloads and unzips a Kaggle dataset to dest_dir.
+    Downloads and unzips a Kaggle dataset to dest_dir using Kaggle REST API v1.
     Returns the path of the directory containing the unzipped files.
     """
-    api = _get_api()
+    parts = [p.strip() for p in ref.strip("/").split("/") if p.strip()]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid Kaggle dataset ref: {ref!r}")
+    owner, slug = urllib.parse.quote(parts[0], safe=""), urllib.parse.quote(parts[1], safe="")
+
+    headers = _build_auth_headers()
+    api_url = f"{KAGGLE_API_BASE}/datasets/download/{owner}/{slug}"
+
+    # Step 1: Ask Kaggle API for the signed GCS redirect URL (don't leak Bearer token to GCS)
+    init_resp = _request_with_proxy_fallback(
+        api_url,
+        headers=headers,
+        timeout_sec=25.0,
+        follow_redirects=False,
+    )
+    if init_resp.status_code == 401:
+        raise RuntimeError("Kaggle API authentication failed (401 Unauthorized).")
+    if init_resp.status_code == 404:
+        raise RuntimeError(f"Kaggle dataset not found: {ref}")
+    if init_resp.status_code in (301, 302, 303, 307, 308):
+        download_url = init_resp.headers.get("location") or init_resp.headers.get("Location")
+        if not download_url:
+            raise RuntimeError("Kaggle redirect response missing Location header.")
+        download_headers = None
+    elif init_resp.status_code == 200:
+        download_url = None
+        download_headers = None
+    else:
+        raise RuntimeError(
+            f"Kaggle download API returned HTTP {init_resp.status_code}: {(init_resp.text or '')[:200]}"
+        )
+
     Path(dest_dir).mkdir(parents=True, exist_ok=True)
-    # Download zip file then unzip
-    api.dataset_download_files(ref, path=dest_dir, unzip=True, quiet=False)
+    archive_path = os.path.join(dest_dir, "__kaggle_archive.zip")
+
+    try:
+        if download_url is None:
+            content = init_resp.content or b""
+            if len(content) > KAGGLE_MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("Kaggle dataset exceeds maximum allowed download size.")
+            with open(archive_path, "wb") as fh:
+                fh.write(content)
+        else:
+            # Step 2: Stream archive from GCS (with automatic proxy fallback if GCS is blocked)
+            dl_resp = _request_with_proxy_fallback(
+                download_url,
+                headers=download_headers,
+                timeout_sec=240.0,
+                follow_redirects=True,
+                stream=True,
+            )
+            if dl_resp.status_code != 200:
+                raise RuntimeError(f"Kaggle archive download failed with HTTP {dl_resp.status_code}")
+
+            total = 0
+            with open(archive_path, "wb") as fh:
+                for chunk in dl_resp.iter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > KAGGLE_MAX_DOWNLOAD_BYTES:
+                        raise RuntimeError("Kaggle dataset exceeds maximum allowed download size.")
+                    fh.write(chunk)
+
+        if zipfile.is_zipfile(archive_path):
+            _safe_extract_zip(archive_path, dest_dir)
+            os.remove(archive_path)
+        else:
+            # Some single-file Kaggle datasets are returned raw rather than zipped
+            fallback_name = f"{parts[1]}.dat"
+            os.replace(archive_path, os.path.join(dest_dir, fallback_name))
+    except BaseException:
+        if os.path.exists(archive_path):
+            try:
+                os.remove(archive_path)
+            except OSError:
+                pass
+        raise
+
     return dest_dir
 
 

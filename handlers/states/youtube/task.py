@@ -4,6 +4,11 @@ import os
 import asyncio
 import logging
 import uuid
+from core.disk_guard import (
+    ensure_disk_space_for_download,
+    register_active_paths,
+    unregister_active_paths,
+)
 from core.task_utils import async_temp_dir, get_file_size_async, remove_files_async
 from core.database import (
     is_vip,
@@ -345,6 +350,14 @@ async def background_yt_download(
             updater_task = asyncio.create_task(update_progress_message())
 
             try:
+                disk_ok, _free_gb = await ensure_disk_space_for_download(bot=context.bot)
+                if not disk_ok:
+                    await _safe_notify(
+                        "⚠️ فضای موقت سرور در حال پاک‌سازی است. لطفاً چند دقیقه بعد دوباره تلاش کنید."
+                    )
+                    await _refund_quota_once()
+                    return
+
                 # =========================================
                 # VIDEO
                 # =========================================
@@ -352,6 +365,7 @@ async def background_yt_download(
                 if format_type == "video":
                     downloaded_files = []
                     zip_artifacts = []
+                    protected_paths = []
 
                     raw_file = None
                     try:
@@ -362,6 +376,8 @@ async def background_yt_download(
                             progress_dict,
                             max_size,
                         )
+                        if raw_file and isinstance(raw_file, str) and raw_file != "TOO_LARGE":
+                            protected_paths.extend(register_active_paths([raw_file]))
 
                         progress_dict["is_finished"] = True
 
@@ -405,6 +421,8 @@ async def background_yt_download(
                                         50 * 1024 * 1024,
                                     )
                                     zip_artifacts.extend(zip_parts)
+                                    protected_paths.extend(register_active_paths(zip_parts))
+                                    stale_intermediates = [raw_file]
                                     if split_method == "concat":
                                         full_zip = os.path.join(
                                             os.path.dirname(raw_file) or ".",
@@ -412,11 +430,22 @@ async def background_yt_download(
                                         )
                                         if await asyncio.to_thread(os.path.isfile, full_zip):
                                             zip_artifacts.append(full_zip)
+                                            if full_zip not in zip_parts:
+                                                stale_intermediates.append(full_zip)
+                                    # Immediately free raw video + unsplit full zip before slow Bale upload
+                                    to_drop_now = [p for p in stale_intermediates if p and p not in zip_parts]
+                                    if to_drop_now:
+                                        unregister_active_paths(to_drop_now)
+                                        await remove_files_async(to_drop_now)
                                     result = zip_parts
                                 else:
                                     archive_basename = ""
                                     split_method = "single"
                                     result = await split_video_if_needed(raw_file)
+                                    protected_paths.extend(register_active_paths(result))
+                                    if raw_file not in result:
+                                        unregister_active_paths([raw_file])
+                                        await remove_files_async([raw_file])
                             else:
                                 result = [raw_file]
 
@@ -598,7 +627,8 @@ async def background_yt_download(
                         await _refund_quota_once()
 
                     finally:
-                        await remove_files_async(list(dict.fromkeys([*downloaded_files, *zip_artifacts])))
+                        unregister_active_paths(protected_paths)
+                        await remove_files_async(list(dict.fromkeys([*downloaded_files, *zip_artifacts, *([raw_file] if isinstance(raw_file, str) and raw_file != "TOO_LARGE" else [])])))
 
                 # =========================================
                 # AUDIO
@@ -607,6 +637,7 @@ async def background_yt_download(
                 elif format_type == "audio":
                     file_path = None
                     zip_artifacts = []
+                    protected_audio_paths = []
 
                     try:
                         max_size = 1 * 1024 * 1024 * 1024
@@ -614,6 +645,8 @@ async def background_yt_download(
                             url,
                             max_size,
                         )
+                        if file_path and isinstance(file_path, str) and file_path != "TOO_LARGE":
+                            protected_audio_paths.extend(register_active_paths([file_path]))
 
                         progress_dict["is_finished"] = True
 
@@ -860,6 +893,7 @@ async def background_yt_download(
                         await _refund_quota_once()
 
                     finally:
+                        unregister_active_paths(protected_audio_paths)
                         await remove_files_async([file_path, *zip_artifacts])
 
             except Exception as e:

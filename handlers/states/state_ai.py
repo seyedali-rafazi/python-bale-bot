@@ -10,7 +10,13 @@ from telegram.ext import ContextTypes
 
 from core.state_manager import clear_state, set_state
 from core.task_utils import track_task
-from core.database import can_user_ask_ai, decrement_ai_question, increment_ai_question, log_upload_success
+from core.database import (
+    can_user_ask_ai,
+    decrement_ai_question,
+    increment_ai_question,
+    log_upload_failed,
+    log_upload_success,
+)
 from handlers.utils import safe_edit_or_reply
 from services.rate_limiter import user_action_lock
 
@@ -51,6 +57,7 @@ async def process_ai_chat(
 
         if not answer or answer.startswith(("⏳", "⛔", "❌")):
             await decrement_ai_question(chat_id)
+            await log_upload_failed("ai_chat", chat_id)
         else:
             await log_upload_success("ai_chat", chat_id)
 
@@ -64,6 +71,10 @@ async def process_ai_chat(
         logger.exception("process_ai_chat failed")
         try:
             await decrement_ai_question(chat_id)
+        except Exception:
+            pass
+        try:
+            await log_upload_failed("ai_chat", chat_id)
         except Exception:
             pass
 
@@ -97,6 +108,7 @@ async def process_ai_tts(
             audio_fp = await text_to_speech(text)
 
         if not audio_fp:
+            await log_upload_failed("ai_chat", chat_id)
             await context.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=message_id,
@@ -118,6 +130,10 @@ async def process_ai_tts(
 
     except Exception:
         logger.exception("process_ai_tts failed")
+        try:
+            await log_upload_failed("ai_chat", chat_id)
+        except Exception:
+            pass
 
         try:
             await context.bot.edit_message_text(
@@ -146,6 +162,7 @@ async def process_ai_image(
             img_fp = await generate_image(text)
 
         if not img_fp:
+            await log_upload_failed("ai_chat", chat_id)
             await context.bot.edit_message_text(
                 chat_id=chat_id,
                 message_id=message_id,
@@ -167,6 +184,10 @@ async def process_ai_image(
 
     except Exception:
         logger.exception("process_ai_image failed")
+        try:
+            await log_upload_failed("ai_chat", chat_id)
+        except Exception:
+            pass
 
         try:
             await context.bot.edit_message_text(
@@ -344,12 +365,21 @@ async def handle_ai_photo(
         async with ai_media_semaphore:
             extracted_text = await asyncio.wait_for(perform_ocr(image_bytes), timeout=35.0)
 
+        if not extracted_text or extracted_text.startswith("❌"):
+            await log_upload_failed("ai_chat", chat_id)
+            await msg.edit_text((extracted_text or "❌ خطا در OCR.")[:4096])
+            return
+
         out_text = f"✅ متن استخراج شده:\n\n{extracted_text}"[:4096]
         await msg.edit_text(out_text)
         await log_upload_success("ai_chat", chat_id)
 
     except Exception:
         logger.exception("handle_ai_photo failed")
+        try:
+            await log_upload_failed("ai_chat", chat_id)
+        except Exception:
+            pass
 
         await safe_edit_or_reply(msg, "❌ خطا در پردازش تصویر")
 
