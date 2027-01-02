@@ -23,6 +23,15 @@ logger = logging.getLogger(__name__)
 
 DOWNLOAD_DIR = "downloads"
 COOKIE_FILE = os.getenv("YTDLP_COOKIE_FILE", "cookies.txt")
+COOKIE_FILES_ENV = os.getenv("YTDLP_COOKIE_FILES", "")
+COOKIE_DIR_ENV = os.getenv("YTDLP_COOKIE_DIR", "")
+YTDLP_COOKIE_COOLDOWN_SEC = max(
+    60, int(os.getenv("YTDLP_COOKIE_COOLDOWN_SEC", "3600"))
+)
+YTDLP_CONCURRENT_FRAGMENTS = max(
+    1, min(16, int(os.getenv("YTDLP_CONCURRENT_FRAGMENTS", "4")))
+)
+YTDLP_PLAYER_CLIENT = os.getenv("YTDLP_PLAYER_CLIENT", "web_embedded").strip() or "web_embedded"
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
@@ -69,21 +78,135 @@ def get_video_duration(file_path):
 _cookie_cache_checked_at: float = 0.0
 _cookie_cache_exists: bool = False
 _cookie_warned_missing: bool = False
+_cookie_pool_lock = threading.Lock()
+_cookie_pool_files: list[str] = []
+_cookie_rr_index: int = 0
+_cookie_cooldown_until: dict[str, float] = {}
+
+_RATE_LIMIT_ERROR_MARKERS = (
+    "rate-limited",
+    "rate limit",
+    "try again later",
+    "confirm you’re not a bot",
+    "confirm you're not a bot",
+    "too many requests",
+    "http error 429",
+)
 
 
-def _cookie_args():
-    global _cookie_cache_checked_at, _cookie_cache_exists, _cookie_warned_missing
-    if not COOKIE_FILE:
-        return []
-    now = time.monotonic()
+def _discover_configured_cookie_candidates() -> list[str]:
+    """Collect candidate cookie file paths from YTDLP_COOKIE_FILES, YTDLP_COOKIE_DIR, or YTDLP_COOKIE_FILE."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    raw_list = (os.getenv("YTDLP_COOKIE_FILES") or COOKIE_FILES_ENV or "").strip()
+    if raw_list:
+        for item in raw_list.split(","):
+            p = item.strip()
+            if p and p not in seen:
+                seen.add(p)
+                candidates.append(p)
+
+    cookie_dir = (os.getenv("YTDLP_COOKIE_DIR") or COOKIE_DIR_ENV or "").strip()
+    if cookie_dir and os.path.isdir(cookie_dir):
+        try:
+            for fname in sorted(os.listdir(cookie_dir)):
+                if fname.lower().endswith(".txt"):
+                    p = os.path.join(cookie_dir, fname)
+                    if p not in seen:
+                        seen.add(p)
+                        candidates.append(p)
+        except OSError:
+            pass
+
+    if not candidates and COOKIE_FILE:
+        candidates.append(COOKIE_FILE)
+
+    return candidates
+
+
+def _refresh_cookie_pool_locked(now: float) -> list[str]:
+    global _cookie_cache_checked_at, _cookie_cache_exists, _cookie_warned_missing, _cookie_pool_files
     if now - _cookie_cache_checked_at > 60.0:
-        _cookie_cache_exists = os.path.exists(COOKIE_FILE)
+        candidates = _discover_configured_cookie_candidates()
+        existing = [p for p in candidates if os.path.exists(p)]
+        _cookie_pool_files = existing
+        _cookie_cache_exists = bool(existing)
         _cookie_cache_checked_at = now
-        if not _cookie_cache_exists and not _cookie_warned_missing:
-            print(f"Cookie file not found: {COOKIE_FILE}")
+        if not existing and candidates and not _cookie_warned_missing:
+            print(f"Cookie file not found: {candidates[0]}")
             _cookie_warned_missing = True
-    if _cookie_cache_exists:
-        return ["--cookies", COOKIE_FILE]
+    return _cookie_pool_files
+
+
+def _select_next_cookie(exclude: set[str] | None = None) -> str | None:
+    """Pick the next healthy (non-rate-limited) cookie file in round-robin order."""
+    global _cookie_rr_index
+    now = time.monotonic()
+    excl = exclude or set()
+    with _cookie_pool_lock:
+        files = _refresh_cookie_pool_locked(now)
+        if not files:
+            return None
+
+        # Filter out excluded paths
+        pool = [p for p in files if p not in excl]
+        if not pool:
+            return None
+
+        n = len(pool)
+        # First pass: pick next cookie whose cooldown has expired
+        for offset in range(n):
+            idx = (_cookie_rr_index + offset) % n
+            candidate = pool[idx]
+            if now >= _cookie_cooldown_until.get(candidate, 0.0):
+                _cookie_rr_index = (idx + 1) % n
+                return candidate
+
+        # All cookies in cooldown: pick the one expiring soonest
+        soonest = min(pool, key=lambda p: _cookie_cooldown_until.get(p, 0.0))
+        return soonest
+
+
+def mark_cookie_rate_limited(cookie_path: str | None, cooldown_sec: float | None = None) -> None:
+    """Put a rate-limited YouTube cookie file on cooldown so other cookies take over."""
+    if not cookie_path:
+        return
+    cd = YTDLP_COOKIE_COOLDOWN_SEC if cooldown_sec is None else max(10.0, float(cooldown_sec))
+    until = time.monotonic() + cd
+    with _cookie_pool_lock:
+        _cookie_cooldown_until[cookie_path] = until
+        now = time.monotonic()
+        healthy = sum(1 for p in _cookie_pool_files if now >= _cookie_cooldown_until.get(p, 0.0))
+        total = len(_cookie_pool_files)
+    logger.warning(
+        "[yt-cookies] Cookie '%s' rate-limited; cooldown %.0fs (healthy=%d/%d)",
+        os.path.basename(cookie_path),
+        cd,
+        healthy,
+        total,
+    )
+
+
+def _is_youtube_rate_limit_output(output: str) -> bool:
+    low = (output or "").lower()
+    return any(marker in low for marker in _RATE_LIMIT_ERROR_MARKERS)
+
+
+def _extract_cookie_from_cmd(cmd: list[str]) -> str | None:
+    try:
+        idx = cmd.index("--cookies")
+        if idx + 1 < len(cmd):
+            return cmd[idx + 1]
+    except ValueError:
+        pass
+    return None
+
+
+def _cookie_args(cookie_path: str | None = None, *, exclude: set[str] | None = None) -> list[str]:
+    chosen = cookie_path if cookie_path is not None else _select_next_cookie(exclude=exclude)
+    if chosen:
+        return ["--cookies", chosen]
     return []
 
 
@@ -123,7 +246,7 @@ def get_base_search_cmd() -> list[str]:
     return cmd
 
 
-def _base_ytdlp_cmd():
+def _base_ytdlp_cmd(cookie_path: str | None = None, *, exclude_cookies: set[str] | None = None):
     cmd = list(get_ytdlp_executable())
     cmd.extend(
         [
@@ -147,12 +270,12 @@ def _base_ytdlp_cmd():
             "--remote-components",
             "ejs:github",
             "--extractor-args",
-            "youtube:player_client=android_embed,web_embedded",
+            f"youtube:player_client={YTDLP_PLAYER_CLIENT}",
             "--no-playlist",
         ]
     )
 
-    cmd.extend(_cookie_args())
+    cmd.extend(_cookie_args(cookie_path=cookie_path, exclude=exclude_cookies))
 
     return cmd
 
@@ -722,6 +845,8 @@ async def _run_async_subprocess_and_capture(
         return False, f"{full_output}\nTimed out after {timeout_sec}s".strip()
     if rc != 0:
         logger.warning("yt-dlp failed (rc=%s): %s", rc, full_output[-400:])
+        if _is_youtube_rate_limit_output(full_output):
+            mark_cookie_rate_limited(_extract_cookie_from_cmd(cmd))
         return False, full_output
     return True, full_output
 
@@ -1151,21 +1276,26 @@ async def async_download_youtube_video(
 
     output_template = os.path.join(DOWNLOAD_DIR, f"%(id)s_{req_id}.%(ext)s")
     format_selector = _normalize_format_selector(str(quality))
-    cmd = _base_ytdlp_cmd()
-    cmd.extend(
-        [
-            "--newline",
-            "-f",
-            format_selector,
-            "--merge-output-format",
-            "mp4",
-            "--max-filesize",
-            str(max_filesize),
-            "-o",
-            output_template,
-            url,
-        ]
-    )
+
+    def _build_video_cmd(exclude_cookies: set[str] | None = None) -> list[str]:
+        c = _base_ytdlp_cmd(exclude_cookies=exclude_cookies)
+        c.extend(
+            [
+                "--newline",
+                "--concurrent-fragments",
+                str(YTDLP_CONCURRENT_FRAGMENTS),
+                "-f",
+                format_selector,
+                "--merge-output-format",
+                "mp4",
+                "--max-filesize",
+                str(max_filesize),
+                "-o",
+                output_template,
+                url,
+            ]
+        )
+        return c
 
     def _cleanup_req_files() -> None:
         for p in glob.glob(os.path.join(DOWNLOAD_DIR, f"*_{req_id}*")):
@@ -1174,9 +1304,25 @@ async def async_download_youtube_video(
             except OSError:
                 pass
 
+    tried_cookies: set[str] = set()
+    ok = False
+    output = ""
     try:
         async with _YTDLP_DOWNLOAD_SEMAPHORE:
-            ok, output = await _run_async_subprocess_and_capture(cmd, progress_dict=progress_dict)
+            for attempt in range(2):
+                cmd = _build_video_cmd(exclude_cookies=tried_cookies if attempt > 0 else None)
+                used_cookie = _extract_cookie_from_cmd(cmd)
+                ok, output = await _run_async_subprocess_and_capture(cmd, progress_dict=progress_dict)
+                if ok:
+                    break
+                if used_cookie and _is_youtube_rate_limit_output(output):
+                    tried_cookies.add(used_cookie)
+                    await asyncio.to_thread(_cleanup_req_files)
+                    # Only retry if another healthy cookie exists
+                    if _select_next_cookie(exclude=tried_cookies) is not None:
+                        logger.info("[yt-cookies] Retrying video download with next cookie...")
+                        continue
+                break
     except BaseException:
         await asyncio.to_thread(_cleanup_req_files)
         raise
@@ -1217,25 +1363,30 @@ async def async_download_youtube_audio(
     video_id = extract_yt_id_fast(url)
 
     output_template = os.path.join(DOWNLOAD_DIR, f"%(id)s_{req_id}.%(ext)s")
-    cmd = _base_ytdlp_cmd()
-    cmd.extend(
-        [
-            "--newline",
-            "-f",
-            "bestaudio/best",
-            "--extract-audio",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "192K",
-            "--embed-metadata",
-            "--max-filesize",
-            str(max_filesize),
-            "-o",
-            output_template,
-            url,
-        ]
-    )
+
+    def _build_audio_cmd(exclude_cookies: set[str] | None = None) -> list[str]:
+        c = _base_ytdlp_cmd(exclude_cookies=exclude_cookies)
+        c.extend(
+            [
+                "--newline",
+                "--concurrent-fragments",
+                str(YTDLP_CONCURRENT_FRAGMENTS),
+                "-f",
+                "bestaudio/best",
+                "--extract-audio",
+                "--audio-format",
+                "mp3",
+                "--audio-quality",
+                "192K",
+                "--embed-metadata",
+                "--max-filesize",
+                str(max_filesize),
+                "-o",
+                output_template,
+                url,
+            ]
+        )
+        return c
 
     def _cleanup_audio_req_files() -> None:
         for p in glob.glob(os.path.join(DOWNLOAD_DIR, f"*_{req_id}*")):
@@ -1244,9 +1395,24 @@ async def async_download_youtube_audio(
             except OSError:
                 pass
 
+    tried_cookies: set[str] = set()
+    ok = False
+    output = ""
     try:
         async with _YTDLP_DOWNLOAD_SEMAPHORE:
-            ok, output = await _run_async_subprocess_and_capture(cmd)
+            for attempt in range(2):
+                cmd = _build_audio_cmd(exclude_cookies=tried_cookies if attempt > 0 else None)
+                used_cookie = _extract_cookie_from_cmd(cmd)
+                ok, output = await _run_async_subprocess_and_capture(cmd)
+                if ok:
+                    break
+                if used_cookie and _is_youtube_rate_limit_output(output):
+                    tried_cookies.add(used_cookie)
+                    await asyncio.to_thread(_cleanup_audio_req_files)
+                    if _select_next_cookie(exclude=tried_cookies) is not None:
+                        logger.info("[yt-cookies] Retrying audio download with next cookie...")
+                        continue
+                break
     except BaseException:
         await asyncio.to_thread(_cleanup_audio_req_files)
         raise
