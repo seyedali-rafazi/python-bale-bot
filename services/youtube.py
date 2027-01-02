@@ -1600,6 +1600,14 @@ async def async_list_youtube_subtitles(url: str) -> dict | None:
     }
 
 
+_inflight_subtitles: dict[str, asyncio.Task] = {}
+_YT_SUB_TRANSLATE_SEMAPHORE = asyncio.Semaphore(
+    max(1, int(os.getenv("YT_SUB_TRANSLATE_MAX_CONCURRENT", "3")))
+)
+_YT_SUB_MAX_TRANSLATE_CUES = max(100, int(os.getenv("YT_SUB_MAX_TRANSLATE_CUES", "1200")))
+_YT_SUB_CACHE_TTL_SEC = 21600  # 6 hours
+
+
 async def async_download_youtube_subtitle_srt(
     url: str,
     lang: str,
@@ -1608,88 +1616,136 @@ async def async_download_youtube_subtitle_srt(
 ) -> tuple[bytes | None, str | None]:
     """
     Download a single subtitle track as clean UTF-8 .srt bytes without downloading video/audio.
+    Uses 6-hour Redis/memory cache + singleflight dedup to avoid duplicate yt-dlp work.
     Cleans up its temporary directory immediately in `finally`.
     """
+    import hashlib
     import shutil
     import tempfile
+    from services.cache_service import cache_get, cache_set
 
     safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang or "").strip())
     if not safe_lang:
         return None, None
 
-    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="yt_sub_")
-    try:
-        out_tpl = os.path.join(tmp_dir, "sub.%(ext)s")
-        cmd = get_base_search_cmd()
-        cmd.extend(
-            [
-                "--skip-download",
-                "--no-playlist",
-                "--sub-langs",
-                safe_lang,
-                "--sub-format",
-                "srt/vtt/best",
-                "--convert-subs",
-                "srt",
-                "-o",
-                out_tpl,
-            ]
-        )
-        if auto:
-            cmd.append("--write-auto-subs")
-        else:
-            cmd.append("--write-subs")
-        cmd.append(url)
+    vid_id = extract_yt_id(url) or hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
+    out_name = f"subtitle_{vid_id}_{safe_lang}.srt"
+    cache_key = f"yt_sub:{vid_id}:{safe_lang}:{'a' if auto else 'm'}"
 
-        async with _YTDLP_INFO_SEMAPHORE:
-            rc, _out, err = await _run_async_subprocess(cmd, timeout_sec=35.0)
+    cached = await cache_get(cache_key)
+    if isinstance(cached, str) and cached.strip():
+        return cached.encode("utf-8"), out_name
 
-        if rc != 0:
-            logger.warning("yt-dlp subtitle download rc=%s lang=%s err=%s", rc, safe_lang, (err or "")[:200])
+    existing = _inflight_subtitles.get(cache_key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
 
-        def _read_best_sub() -> tuple[bytes | None, str | None]:
-            srt_files = []
-            vtt_files = []
-            for fname in os.listdir(tmp_dir):
-                fpath = os.path.join(tmp_dir, fname)
-                if not os.path.isfile(fpath):
-                    continue
-                low = fname.lower()
-                if low.endswith(".srt"):
-                    srt_files.append(fpath)
-                elif low.endswith(".vtt"):
-                    vtt_files.append(fpath)
+    async def _fetch() -> tuple[bytes | None, str | None]:
+        tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="yt_sub_")
+        try:
+            out_tpl = os.path.join(tmp_dir, "sub.%(ext)s")
+            cmd = get_base_search_cmd()
+            cmd.extend(
+                [
+                    "--skip-download",
+                    "--no-playlist",
+                    "--sub-langs",
+                    safe_lang,
+                    "--sub-format",
+                    "srt/vtt/best",
+                    "--convert-subs",
+                    "srt",
+                    "-o",
+                    out_tpl,
+                ]
+            )
+            if auto:
+                cmd.append("--write-auto-subs")
+            else:
+                cmd.append("--write-subs")
+            cmd.append(url)
 
-            vid_id = extract_yt_id(url) or "video"
-            out_name = f"subtitle_{vid_id}_{safe_lang}.srt"
+            async with _YTDLP_INFO_SEMAPHORE:
+                rc, _out, err = await _run_async_subprocess(cmd, timeout_sec=35.0)
 
-            if srt_files:
-                with open(srt_files[0], "r", encoding="utf-8", errors="replace") as fh:
-                    content = fh.read().strip()
-                if content:
-                    return (content + "\n").encode("utf-8"), out_name
+            if rc != 0:
+                logger.warning("yt-dlp subtitle download rc=%s lang=%s err=%s", rc, safe_lang, (err or "")[:200])
 
-            if vtt_files:
-                with open(vtt_files[0], "r", encoding="utf-8", errors="replace") as fh:
-                    vtt_content = fh.read()
-                converted = _vtt_to_srt(vtt_content)
-                if converted.strip():
-                    return converted.encode("utf-8"), out_name
+            def _read_best_sub() -> str | None:
+                srt_files = []
+                vtt_files = []
+                for fname in os.listdir(tmp_dir):
+                    fpath = os.path.join(tmp_dir, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    low = fname.lower()
+                    if low.endswith(".srt"):
+                        srt_files.append(fpath)
+                    elif low.endswith(".vtt"):
+                        vtt_files.append(fpath)
 
-            return None, None
+                if srt_files:
+                    with open(srt_files[0], "r", encoding="utf-8", errors="replace") as fh:
+                        content = fh.read().strip()
+                    if content:
+                        return content + "\n"
 
-        return await asyncio.to_thread(_read_best_sub)
-    finally:
-        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+                if vtt_files:
+                    with open(vtt_files[0], "r", encoding="utf-8", errors="replace") as fh:
+                        vtt_content = fh.read()
+                    converted = _vtt_to_srt(vtt_content)
+                    if converted.strip():
+                        return converted
+
+                return None
+
+            srt_text = await asyncio.to_thread(_read_best_sub)
+            if not srt_text:
+                return None, None
+            # Only cache reasonably sized subtitles (<= 512 KB) to keep Redis lean
+            if len(srt_text.encode("utf-8")) <= 512 * 1024:
+                await cache_set(cache_key, srt_text, ttl_sec=_YT_SUB_CACHE_TTL_SEC)
+            return srt_text.encode("utf-8"), out_name
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+
+    task = asyncio.create_task(_fetch())
+    _inflight_subtitles[cache_key] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _inflight_subtitles.get(cache_key) is done_task:
+            _inflight_subtitles.pop(cache_key, None)
+        if not done_task.cancelled():
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
 
 
-async def async_translate_srt_to_persian(srt_text: str) -> str:
-    """Translate SRT subtitle cues to Persian in lightweight batches while preserving exact timestamps."""
+async def async_translate_srt_to_persian(
+    srt_text: str,
+    *,
+    cache_id: str | None = None,
+) -> str:
+    """
+    Translate SRT subtitle cues to Persian in bounded batches while preserving exact timestamps.
+    Protected by concurrency semaphore, max cue cap, total time budget, and optional Redis cache.
+    """
+    from services.cache_service import cache_get, cache_set
     from services.translator import async_translate_text
 
     normalized = (srt_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return ""
+
+    cache_key = f"yt_sub_fa:{cache_id}" if cache_id else None
+    if cache_key:
+        cached = await cache_get(cache_key)
+        if isinstance(cached, str) and cached.strip():
+            return cached
 
     raw_blocks = re.split(r"\n{2,}", normalized)
     cues: list[tuple[str, str, str]] = []
@@ -1706,11 +1762,14 @@ async def async_translate_srt_to_persian(srt_text: str) -> str:
     if not cues:
         return srt_text
 
+    # Cap translated cues so multi-hour podcasts never monopolize translation slots
+    cues_to_translate = cues[:_YT_SUB_MAX_TRANSLATE_CUES]
+
     sep = "\n<<<SUB_SEP>>>\n"
     batches: list[list[int]] = []
     cur_batch: list[int] = []
     cur_len = 0
-    for i, (_idx, _ts, body) in enumerate(cues):
+    for i, (_idx, _ts, body) in enumerate(cues_to_translate):
         add_len = len(body) + len(sep)
         if cur_batch and (cur_len + add_len > 2200 or len(cur_batch) >= 35):
             batches.append(cur_batch)
@@ -1722,23 +1781,33 @@ async def async_translate_srt_to_persian(srt_text: str) -> str:
         batches.append(cur_batch)
 
     translated_bodies = [c[2] for c in cues]
+    deadline = time.monotonic() + 45.0
 
-    for batch in batches:
-        joined = sep.join(cues[i][2] for i in batch)
-        try:
-            tr = await async_translate_text("en", "fa", joined)
-        except Exception:
-            continue
-        if not tr or tr.startswith("❌"):
-            continue
-        parts = re.split(r"\s*<<<\s*SUB_SEP\s*>>>\s*", tr.strip())
-        if len(parts) == len(batch):
-            for idx_pos, part_text in zip(batch, parts):
-                cleaned = part_text.strip()
-                if cleaned:
-                    translated_bodies[idx_pos] = cleaned
+    async with _YT_SUB_TRANSLATE_SEMAPHORE:
+        for batch in batches:
+            if time.monotonic() >= deadline:
+                break
+            joined = sep.join(cues[i][2] for i in batch)
+            try:
+                tr = await asyncio.wait_for(
+                    async_translate_text("en", "fa", joined),
+                    timeout=12.0,
+                )
+            except Exception:
+                continue
+            if not tr or tr.startswith("❌"):
+                continue
+            parts = re.split(r"\s*<<<\s*SUB_SEP\s*>>>\s*", tr.strip())
+            if len(parts) == len(batch):
+                for idx_pos, part_text in zip(batch, parts):
+                    cleaned = part_text.strip()
+                    if cleaned:
+                        translated_bodies[idx_pos] = cleaned
 
     out_blocks = []
     for i, (idx_line, ts_line, _orig) in enumerate(cues):
         out_blocks.append(f"{idx_line}\n{ts_line}\n{translated_bodies[i]}")
-    return "\n\n".join(out_blocks) + "\n"
+    result = "\n\n".join(out_blocks) + "\n"
+    if cache_key and len(result.encode("utf-8")) <= 512 * 1024:
+        await cache_set(cache_key, result, ttl_sec=43200)
+    return result

@@ -684,33 +684,17 @@ async def send_yt_subtitle_options(
         await message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
 
 
-async def youtube_subtitle_callback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+async def _deliver_youtube_subtitle_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    query,
+    chat_id: str,
+    url: str,
+    title: str,
+    lang: str,
+    token: str,
+    is_auto: bool,
+    translate_fa: bool,
 ) -> None:
-    """Download and deliver the selected YouTube subtitle as a lightweight .srt document."""
-    query = update.callback_query
-    try:
-        await query.answer()
-    except Exception:
-        pass
-
-    data = query.data or ""
-    chat_id = str(query.message.chat_id)
-    parts = data.split("_", 3)
-    if len(parts) != 4 or parts[0] != "ytsub":
-        return
-
-    mode, token, lang = parts[1], parts[2], parts[3]
-    session = _yt_sub_sessions.get(token)
-    if not session or str(session.get("chat_id")) != chat_id:
-        await query.edit_message_text("❌ این درخواست منقضی شده است. لطفاً دوباره لینک ویدیو را بفرستید.")
-        return
-
-    url = session["url"]
-    title = session.get("title") or "YouTube Video"
-    is_auto = mode in ("a", "ta")
-    translate_fa = mode in ("tm", "ta")
-
     async with user_action_lock(chat_id, f"yt_sub_{token}_{lang}", timeout_sec=15) as acquired:
         if not acquired:
             return
@@ -736,7 +720,10 @@ async def youtube_subtitle_callback(
 
             if translate_fa:
                 raw_text = srt_bytes.decode("utf-8", errors="replace")
-                translated = await async_translate_srt_to_persian(raw_text)
+                cache_id = f"{filename}:{'a' if is_auto else 'm'}"
+                translated = await async_translate_srt_to_persian(
+                    raw_text, cache_id=cache_id
+                )
                 srt_bytes = translated.encode("utf-8")
                 filename = filename.rsplit(".", 1)[0] + "_fa.srt"
 
@@ -766,3 +753,46 @@ async def youtube_subtitle_callback(
                 await query.edit_message_text("❌ خطا در دریافت یا ارسال فایل زیرنویس. لطفاً دوباره تلاش کنید.")
             except Exception:
                 pass
+
+
+async def youtube_subtitle_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Dispatch YouTube subtitle download/delivery as a tracked background task."""
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    data = query.data or ""
+    chat_id = str(query.message.chat_id)
+    parts = data.split("_", 3)
+    if len(parts) != 4 or parts[0] != "ytsub":
+        return
+
+    mode, token, lang = parts[1], parts[2], parts[3]
+    session = _yt_sub_sessions.get(token)
+    if not session or str(session.get("chat_id")) != chat_id:
+        await query.edit_message_text("❌ این درخواست منقضی شده است. لطفاً دوباره لینک ویدیو را بفرستید.")
+        return
+
+    url = session["url"]
+    title = session.get("title") or "YouTube Video"
+    is_auto = mode in ("a", "ta")
+    translate_fa = mode in ("tm", "ta")
+
+    track_task(
+        _deliver_youtube_subtitle_task(
+            context,
+            query,
+            chat_id,
+            url,
+            title,
+            lang,
+            token,
+            is_auto,
+            translate_fa,
+        ),
+        name=f"yt_sub_{chat_id}",
+    )

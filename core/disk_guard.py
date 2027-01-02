@@ -48,6 +48,9 @@ _active_paths: dict[str, int] = {}
 
 _last_disk_alert_ts: float = 0.0
 _DISK_ALERT_COOLDOWN_SEC = 900.0  # 15 minutes
+_emergency_cleanup_lock = asyncio.Lock()
+_last_emergency_cleanup_ts: float = 0.0
+_EMERGENCY_CLEANUP_COOLDOWN_SEC = 60.0
 
 
 def _norm_real(path: str) -> str | None:
@@ -283,30 +286,35 @@ async def ensure_disk_space_for_download(
     If free space < warn_free_gb, triggers safe emergency cleanup (never touches active files).
     Returns (allowed_to_download, current_free_gb).
     """
+    global _last_emergency_cleanup_ts
     snap = get_disk_usage_snapshot()
     free_gb = snap["free_gb"]
     if free_gb >= warn_free_gb:
         return True, free_gb
 
-    logger.warning(
-        "⚠️ Low SSD space detected (%.2f GB free < %.1f GB); running safe emergency cleanup",
-        free_gb,
-        warn_free_gb,
-    )
-    scanned, deleted, errors, freed_bytes, skipped = await asyncio.to_thread(
-        cleanup_downloads_sync,
-        DOWNLOAD_CLEANUP_DIRS,
-        ACTIVE_FILE_MIN_AGE_SEC,
-        protect_active=True,
-    )
-    freed_mb = freed_bytes / (1024 * 1024)
-    logger.warning(
-        "🧹 Emergency cleanup done: deleted=%d (%.1f MB freed), skipped_active=%d, errors=%d",
-        deleted,
-        freed_mb,
-        skipped,
-        errors,
-    )
+    async with _emergency_cleanup_lock:
+        now_m = time.monotonic()
+        if now_m - _last_emergency_cleanup_ts >= _EMERGENCY_CLEANUP_COOLDOWN_SEC:
+            _last_emergency_cleanup_ts = now_m
+            logger.warning(
+                "⚠️ Low SSD space detected (%.2f GB free < %.1f GB); running safe emergency cleanup",
+                free_gb,
+                warn_free_gb,
+            )
+            _scanned, deleted, errors, freed_bytes, skipped = await asyncio.to_thread(
+                cleanup_downloads_sync,
+                DOWNLOAD_CLEANUP_DIRS,
+                ACTIVE_FILE_MIN_AGE_SEC,
+                protect_active=True,
+            )
+            freed_mb = freed_bytes / (1024 * 1024)
+            logger.warning(
+                "🧹 Emergency cleanup done: deleted=%d (%.1f MB freed), skipped_active=%d, errors=%d",
+                deleted,
+                freed_mb,
+                skipped,
+                errors,
+            )
 
     snap_after = get_disk_usage_snapshot()
     free_after = snap_after["free_gb"]
