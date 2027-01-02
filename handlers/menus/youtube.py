@@ -5,7 +5,7 @@ from telegram import Update
 from telegram.ext import ContextTypes
 from telegram.error import RetryAfter
 
-from core.state_manager import set_state
+from core.state_manager import async_get_state, set_state
 from core.keyboards import get_youtube_menu_keyboard, get_back_only_keyboard
 from core.database import get_setting, get_top_cached_videos
 from core.task_utils import track_task
@@ -87,6 +87,28 @@ async def btn_yt_link_mp3_req(update: Update, context: ContextTypes.DEFAULT_TYPE
     set_state(chat_id, "waiting_yt_link", format="audio")
     await update.message.reply_text(
         "🔗 لطفاً لینک ویدیو یوتیوب را برای تبدیل به فایل صوتی (MP3) ارسال کنید:",
+        reply_markup=get_back_only_keyboard(),
+    )
+
+
+async def btn_yt_subtitle_req(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_membership(update, context):
+        return
+    chat_id = str(update.effective_chat.id)
+    cur_state = await async_get_state(chat_id)
+    if (
+        isinstance(cur_state, dict)
+        and cur_state.get("step") == "waiting_yt_format"
+        and cur_state.get("yt_url")
+    ):
+        from handlers.states.youtube.callbacks import send_yt_subtitle_options
+
+        await send_yt_subtitle_options(update.message, chat_id, cur_state["yt_url"])
+        return
+
+    set_state(chat_id, "waiting_yt_subtitle_link")
+    await update.message.reply_text(
+        "📝 لطفاً لینک ویدیوی یوتیوب را برای دریافت فایل زیرنویس (SRT) ارسال کنید:",
         reply_markup=get_back_only_keyboard(),
     )
 

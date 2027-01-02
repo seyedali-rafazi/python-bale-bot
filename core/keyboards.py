@@ -57,6 +57,7 @@ def get_yt_format_keyboard():
     keyboard = [
         [KeyboardButton(BTN_YT_VIDEO)],
         [KeyboardButton(BTN_YT_AUDIO)],
+        [KeyboardButton(BTN_YT_SUBTITLE)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
@@ -100,6 +101,7 @@ def get_youtube_menu_keyboard():
         [KeyboardButton(BTN_YT_GLOBAL)],
         [KeyboardButton(BTN_YT_MY_CACHE)],
         [KeyboardButton(BTN_YT_LINK_VID), KeyboardButton(BTN_YT_LINK_MP3)],
+        [KeyboardButton(BTN_YT_SUBTITLE)],
         [KeyboardButton(BTN_BACK)],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)

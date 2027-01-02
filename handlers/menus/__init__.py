@@ -7,6 +7,7 @@ from .youtube import (
     btn_yt_global_req,
     btn_yt_link_vid_req,
     btn_yt_link_mp3_req,
+    btn_yt_subtitle_req,
     btn_yt_top_videos_req,
 )
 from .youtube_archive import (

@@ -104,6 +104,7 @@ from .callbacks import (
     DELIVERY_PROMPT_TEXT,
     build_yt_destination_keyboard,
     create_yt_link_session,
+    send_yt_subtitle_options,
     start_yt_audio_download,
 )
 from .helpers import check_user_limit
@@ -405,6 +406,13 @@ async def handle_youtube_state(
             except Exception as e:
                 print(f"❌ Error: {e}")
                 await update.message.reply_text("❌ خطایی در انتخاب ویدیو رخ داد.")
+        return
+
+    elif step == "waiting_yt_subtitle_link":
+        if "youtube.com" not in text and "youtu.be" not in text:
+            await update.message.reply_text("❌ لینک یوتیوب نامعتبر است.")
+            return
+        await send_yt_subtitle_options(update.message, chat_id, text.strip())
         return
 
     elif step == "waiting_yt_link":

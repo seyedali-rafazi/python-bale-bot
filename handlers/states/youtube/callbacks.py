@@ -1,4 +1,5 @@
 import asyncio
+import io
 import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -12,12 +13,20 @@ from core.keyboards import (
     get_main_menu_keyboard,
 )
 from core.constants import is_s3_enabled
-from core.database import is_vip, increment_yt_downloads
-from services.youtube import get_video_filesize_cached
+from core.database import is_vip, increment_yt_downloads, log_upload_failed, log_upload_success
+from core.yt_moderation import MSG_BLOCKED_CHANNEL, check_video_info_allowed
+from services.youtube import (
+    async_download_youtube_subtitle_srt,
+    async_list_youtube_subtitles,
+    async_translate_srt_to_persian,
+    get_subtitle_lang_label,
+    get_video_filesize_cached,
+)
 from .helpers import check_user_limit
 from .task import background_yt_download
 
 _yt_link_sessions = StateCache(max_capacity=2000, default_ttl=3600.0)
+_yt_sub_sessions = StateCache(max_capacity=2000, default_ttl=3600.0)
 
 DELIVERY_PROMPT_TEXT = (
     "📦 نحوه ارسال ویدیو در بله را انتخاب کنید:\n\n"
@@ -150,7 +159,7 @@ async def youtube_format_callback(
     chat_id = str(query.message.chat_id)
 
     parts = data.split("_", 2)
-    if len(parts) < 3 or parts[0] != "ytfmt" or parts[1] not in ("video", "audio"):
+    if len(parts) < 3 or parts[0] != "ytfmt" or parts[1] not in ("video", "audio", "sub"):
         return
     format_type = parts[1]
     token = parts[2] or None
@@ -163,6 +172,10 @@ async def youtube_format_callback(
         return
 
     url = user_state.get("yt_url")
+    if format_type == "sub":
+        _finish_yt_session(chat_id, token)
+        await send_yt_subtitle_options(query.message, chat_id, url, edit_message=query)
+        return
     _save_yt_session(
         chat_id,
         token,
@@ -532,3 +545,224 @@ async def youtube_quality_callback(update: Update, context: ContextTypes.DEFAULT
             ),
             name=f"yt_dl_{chat_id}",
         )
+
+
+# =========================================================
+# YOUTUBE SUBTITLES (SRT)
+# =========================================================
+
+
+async def send_yt_subtitle_options(
+    message,
+    chat_id: str,
+    url: str,
+    *,
+    edit_message=None,
+) -> None:
+    """Inspect available subtitles for a YouTube URL and send an inline language picker."""
+    status_msg = None
+    if edit_message is not None:
+        try:
+            await edit_message.edit_message_text("⏳ در حال بررسی زیرنویس‌های موجود...")
+        except Exception:
+            pass
+    else:
+        status_msg = await message.reply_text("⏳ در حال بررسی زیرنویس‌های موجود...")
+
+    sub_info = await async_list_youtube_subtitles(url)
+    if not sub_info:
+        err_txt = "❌ اطلاعات ویدیو دریافت نشد. لطفاً لینک را بررسی کنید."
+        if edit_message is not None:
+            await edit_message.edit_message_text(err_txt)
+        elif status_msg is not None:
+            await status_msg.edit_text(err_txt)
+        return
+
+    if not await check_video_info_allowed(sub_info.get("info")):
+        if edit_message is not None:
+            await edit_message.edit_message_text(MSG_BLOCKED_CHANNEL)
+        elif status_msg is not None:
+            await status_msg.edit_text(MSG_BLOCKED_CHANNEL)
+        return
+
+    manual = sub_info["manual"]
+    auto = sub_info["auto"]
+    title = (sub_info["title"] or "YouTube Video")[:120]
+
+    if not manual and not auto:
+        no_sub_txt = f"❌ برای ویدیو «{title}» هیچ زیرنویسی (دستی یا خودکار) در یوتیوب موجود نیست."
+        if edit_message is not None:
+            await edit_message.edit_message_text(no_sub_txt)
+        elif status_msg is not None:
+            await status_msg.edit_text(no_sub_txt)
+        return
+
+    token = uuid.uuid4().hex[:10]
+    _yt_sub_sessions[token] = {
+        "chat_id": str(chat_id),
+        "url": url,
+        "title": title,
+    }
+
+    rows: list[list[InlineKeyboardButton]] = []
+    shown_langs: set[str] = set()
+
+    # 1. Manual subtitles (highest quality)
+    pair: list[InlineKeyboardButton] = []
+    for lang in manual[:6]:
+        shown_langs.add(lang.lower())
+        pair.append(
+            InlineKeyboardButton(
+                f"{get_subtitle_lang_label(lang)} (اصلی)",
+                callback_data=f"ytsub_m_{token}_{lang}",
+            )
+        )
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    # 2. Auto-generated subtitles (for languages not already in manual)
+    auto_pair: list[InlineKeyboardButton] = []
+    for lang in auto:
+        if lang.lower() in shown_langs:
+            continue
+        if len(auto_pair) + sum(len(r) for r in rows) >= 10:
+            break
+        shown_langs.add(lang.lower())
+        auto_pair.append(
+            InlineKeyboardButton(
+                f"{get_subtitle_lang_label(lang)} (خودکار)",
+                callback_data=f"ytsub_a_{token}_{lang}",
+            )
+        )
+        if len(auto_pair) == 2:
+            rows.append(auto_pair)
+            auto_pair = []
+    if auto_pair:
+        rows.append(auto_pair)
+
+    # 3. If Persian is not directly available, offer English->Persian SRT translation
+    has_fa = any(c.lower().startswith("fa") for c in (*manual, *auto))
+    if not has_fa:
+        en_source = None
+        en_is_auto = False
+        for c in manual:
+            if c.lower().startswith("en"):
+                en_source = c
+                en_is_auto = False
+                break
+        if en_source is None:
+            for c in auto:
+                if c.lower().startswith("en"):
+                    en_source = c
+                    en_is_auto = True
+                    break
+        if en_source:
+            mode_tag = "ta" if en_is_auto else "tm"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🇮🇷 ترجمه خودکار زیرنویس به فارسی (SRT)",
+                        callback_data=f"ytsub_{mode_tag}_{token}_{en_source}",
+                    )
+                ]
+            )
+
+    text = (
+        f"📝 **زیرنویس‌های موجود برای:**\n`{title}`\n\n"
+        "زبان مورد نظر خود را برای دریافت فایل **SRT** انتخاب کنید 👇"
+    )
+    markup = InlineKeyboardMarkup(rows)
+
+    if edit_message is not None:
+        await edit_message.edit_message_text(text, reply_markup=markup, parse_mode="Markdown")
+    elif status_msg is not None:
+        await status_msg.edit_text(text, reply_markup=markup, parse_mode="Markdown")
+    else:
+        await message.reply_text(text, reply_markup=markup, parse_mode="Markdown")
+
+
+async def youtube_subtitle_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Download and deliver the selected YouTube subtitle as a lightweight .srt document."""
+    query = update.callback_query
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    data = query.data or ""
+    chat_id = str(query.message.chat_id)
+    parts = data.split("_", 3)
+    if len(parts) != 4 or parts[0] != "ytsub":
+        return
+
+    mode, token, lang = parts[1], parts[2], parts[3]
+    session = _yt_sub_sessions.get(token)
+    if not session or str(session.get("chat_id")) != chat_id:
+        await query.edit_message_text("❌ این درخواست منقضی شده است. لطفاً دوباره لینک ویدیو را بفرستید.")
+        return
+
+    url = session["url"]
+    title = session.get("title") or "YouTube Video"
+    is_auto = mode in ("a", "ta")
+    translate_fa = mode in ("tm", "ta")
+
+    async with user_action_lock(chat_id, f"yt_sub_{token}_{lang}", timeout_sec=15) as acquired:
+        if not acquired:
+            return
+
+        status_txt = (
+            "⏳ در حال دریافت و ترجمه زیرنویس به فارسی (SRT)..."
+            if translate_fa
+            else f"⏳ در حال دریافت فایل زیرنویس ({get_subtitle_lang_label(lang)})..."
+        )
+        try:
+            await query.edit_message_text(status_txt)
+        except Exception:
+            pass
+
+        try:
+            srt_bytes, filename = await async_download_youtube_subtitle_srt(
+                url, lang, auto=is_auto
+            )
+            if not srt_bytes or not filename:
+                await query.edit_message_text("❌ خطا در دریافت زیرنویس این زبان. لطفاً زبان دیگری را امتحان کنید.")
+                await log_upload_failed("youtube", chat_id)
+                return
+
+            if translate_fa:
+                raw_text = srt_bytes.decode("utf-8", errors="replace")
+                translated = await async_translate_srt_to_persian(raw_text)
+                srt_bytes = translated.encode("utf-8")
+                filename = filename.rsplit(".", 1)[0] + "_fa.srt"
+
+            caption = (
+                f"📝 زیرنویس فارسی (ترجمه‌شده)\n🎬 {title}"
+                if translate_fa
+                else f"📝 زیرنویس ({get_subtitle_lang_label(lang)})\n🎬 {title}"
+            )
+
+            doc_fp = io.BytesIO(srt_bytes)
+            doc_fp.name = filename
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=doc_fp,
+                filename=filename,
+                caption=caption[:1024],
+            )
+            await log_upload_success("youtube", chat_id)
+            try:
+                await query.edit_message_text(f"✅ فایل زیرنویس `{filename}` ارسال شد!", parse_mode="Markdown")
+            except Exception:
+                pass
+        except Exception as exc:
+            print(f"❌ Subtitle callback error: {exc}")
+            await log_upload_failed("youtube", chat_id)
+            try:
+                await query.edit_message_text("❌ خطا در دریافت یا ارسال فایل زیرنویس. لطفاً دوباره تلاش کنید.")
+            except Exception:
+                pass

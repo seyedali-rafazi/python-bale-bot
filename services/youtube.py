@@ -1477,3 +1477,268 @@ def search_yt_videos(query, max_results=5):
     except Exception as e:
         print(f"Error searching YT: {e}")
         return []
+
+
+# =========================================================
+# SUBTITLES (LIGHTWEIGHT SRT EXTRACTION + OPTIONAL PERSIAN TRANSLATION)
+# =========================================================
+
+_SUB_LANG_LABELS: dict[str, str] = {
+    "fa": "🇮🇷 فارسی",
+    "fa-IR": "🇮🇷 فارسی",
+    "en": "🇬🇧 انگلیسی",
+    "en-US": "🇺🇸 انگلیسی",
+    "en-GB": "🇬🇧 انگلیسی",
+    "en-orig": "🇬🇧 انگلیسی (اصلی)",
+    "ar": "🇸🇦 عربی",
+    "tr": "🇹🇷 ترکی",
+    "de": "🇩🇪 آلمانی",
+    "fr": "🇫🇷 فرانسوی",
+    "es": "🇪🇸 اسپانیایی",
+    "ru": "🇷🇺 روسی",
+    "ja": "🇯🇵 ژاپنی",
+    "ko": "🇰🇷 کره‌ای",
+    "zh-Hans": "🇨🇳 چینی",
+    "zh-Hant": "🇨🇳 چینی",
+}
+
+_PREFERRED_SUB_LANGS = (
+    "fa",
+    "fa-IR",
+    "en",
+    "en-orig",
+    "en-US",
+    "en-GB",
+    "ar",
+    "tr",
+    "de",
+    "fr",
+    "es",
+    "ru",
+)
+
+
+def get_subtitle_lang_label(code: str) -> str:
+    return _SUB_LANG_LABELS.get(code, f"🌐 {code}")
+
+
+def _sort_sub_langs(lang_codes: list[str]) -> list[str]:
+    clean = [c for c in lang_codes if c and c.lower() != "live_chat"]
+    pref_rank = {c: i for i, c in enumerate(_PREFERRED_SUB_LANGS)}
+    return sorted(clean, key=lambda c: (pref_rank.get(c, 999), c.lower()))
+
+
+def _vtt_to_srt(vtt_text: str) -> str:
+    """Convert WebVTT subtitle text to clean numbered SRT format."""
+    text = (vtt_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n{2,}", text)
+    out_cues: list[str] = []
+    cue_num = 1
+    prev_body = ""
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        if lines[0].startswith(("WEBVTT", "NOTE", "STYLE", "Kind:", "Language:")):
+            continue
+
+        ts_idx = -1
+        for i, ln in enumerate(lines):
+            if "-->" in ln:
+                ts_idx = i
+                break
+        if ts_idx < 0:
+            continue
+
+        ts_line = lines[ts_idx]
+        # Strip trailing VTT cue settings (align:start position:0%) and fix dot->comma
+        ts_parts = ts_line.split("-->")
+        if len(ts_parts) != 2:
+            continue
+        start_ts = ts_parts[0].strip().split()[0].replace(".", ",")
+        end_ts = ts_parts[1].strip().split()[0].replace(".", ",")
+        if start_ts.count(":") == 1:
+            start_ts = f"00:{start_ts}"
+        if end_ts.count(":") == 1:
+            end_ts = f"00:{end_ts}"
+
+        body_lines = []
+        for bl in lines[ts_idx + 1 :]:
+            cleaned = re.sub(r"<[^>]+>", "", bl).strip()
+            if cleaned and (not body_lines or cleaned != body_lines[-1]):
+                body_lines.append(cleaned)
+        body = "\n".join(body_lines).strip()
+        if not body or body == prev_body:
+            continue
+        prev_body = body
+
+        out_cues.append(f"{cue_num}\n{start_ts} --> {end_ts}\n{body}")
+        cue_num += 1
+
+    return "\n\n".join(out_cues) + ("\n" if out_cues else "")
+
+
+async def async_list_youtube_subtitles(url: str) -> dict | None:
+    """Inspect available manual & auto-generated subtitles using cached yt-dlp info."""
+    info = await get_video_info_cached(url)
+    if not info:
+        return None
+
+    manual_raw = info.get("subtitles") or {}
+    auto_raw = info.get("automatic_captions") or {}
+
+    manual = _sort_sub_langs(list(manual_raw.keys())) if isinstance(manual_raw, dict) else []
+    auto = _sort_sub_langs(list(auto_raw.keys())) if isinstance(auto_raw, dict) else []
+
+    return {
+        "title": info.get("title") or "YouTube Video",
+        "video_id": info.get("id") or extract_yt_id(url) or "video",
+        "manual": manual,
+        "auto": auto,
+        "info": info,
+    }
+
+
+async def async_download_youtube_subtitle_srt(
+    url: str,
+    lang: str,
+    *,
+    auto: bool = False,
+) -> tuple[bytes | None, str | None]:
+    """
+    Download a single subtitle track as clean UTF-8 .srt bytes without downloading video/audio.
+    Cleans up its temporary directory immediately in `finally`.
+    """
+    import shutil
+    import tempfile
+
+    safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", (lang or "").strip())
+    if not safe_lang:
+        return None, None
+
+    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix="yt_sub_")
+    try:
+        out_tpl = os.path.join(tmp_dir, "sub.%(ext)s")
+        cmd = get_base_search_cmd()
+        cmd.extend(
+            [
+                "--skip-download",
+                "--no-playlist",
+                "--sub-langs",
+                safe_lang,
+                "--sub-format",
+                "srt/vtt/best",
+                "--convert-subs",
+                "srt",
+                "-o",
+                out_tpl,
+            ]
+        )
+        if auto:
+            cmd.append("--write-auto-subs")
+        else:
+            cmd.append("--write-subs")
+        cmd.append(url)
+
+        async with _YTDLP_INFO_SEMAPHORE:
+            rc, _out, err = await _run_async_subprocess(cmd, timeout_sec=35.0)
+
+        if rc != 0:
+            logger.warning("yt-dlp subtitle download rc=%s lang=%s err=%s", rc, safe_lang, (err or "")[:200])
+
+        def _read_best_sub() -> tuple[bytes | None, str | None]:
+            srt_files = []
+            vtt_files = []
+            for fname in os.listdir(tmp_dir):
+                fpath = os.path.join(tmp_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                low = fname.lower()
+                if low.endswith(".srt"):
+                    srt_files.append(fpath)
+                elif low.endswith(".vtt"):
+                    vtt_files.append(fpath)
+
+            vid_id = extract_yt_id(url) or "video"
+            out_name = f"subtitle_{vid_id}_{safe_lang}.srt"
+
+            if srt_files:
+                with open(srt_files[0], "r", encoding="utf-8", errors="replace") as fh:
+                    content = fh.read().strip()
+                if content:
+                    return (content + "\n").encode("utf-8"), out_name
+
+            if vtt_files:
+                with open(vtt_files[0], "r", encoding="utf-8", errors="replace") as fh:
+                    vtt_content = fh.read()
+                converted = _vtt_to_srt(vtt_content)
+                if converted.strip():
+                    return converted.encode("utf-8"), out_name
+
+            return None, None
+
+        return await asyncio.to_thread(_read_best_sub)
+    finally:
+        await asyncio.to_thread(shutil.rmtree, tmp_dir, True)
+
+
+async def async_translate_srt_to_persian(srt_text: str) -> str:
+    """Translate SRT subtitle cues to Persian in lightweight batches while preserving exact timestamps."""
+    from services.translator import async_translate_text
+
+    normalized = (srt_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+
+    raw_blocks = re.split(r"\n{2,}", normalized)
+    cues: list[tuple[str, str, str]] = []
+    for block in raw_blocks:
+        lines = block.split("\n")
+        if len(lines) < 3 or "-->" not in lines[1]:
+            continue
+        idx_line = lines[0].strip()
+        ts_line = lines[1].strip()
+        body = " ".join(ln.strip() for ln in lines[2:] if ln.strip())
+        if body:
+            cues.append((idx_line, ts_line, body))
+
+    if not cues:
+        return srt_text
+
+    sep = "\n<<<SUB_SEP>>>\n"
+    batches: list[list[int]] = []
+    cur_batch: list[int] = []
+    cur_len = 0
+    for i, (_idx, _ts, body) in enumerate(cues):
+        add_len = len(body) + len(sep)
+        if cur_batch and (cur_len + add_len > 2200 or len(cur_batch) >= 35):
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_len = 0
+        cur_batch.append(i)
+        cur_len += add_len
+    if cur_batch:
+        batches.append(cur_batch)
+
+    translated_bodies = [c[2] for c in cues]
+
+    for batch in batches:
+        joined = sep.join(cues[i][2] for i in batch)
+        try:
+            tr = await async_translate_text("en", "fa", joined)
+        except Exception:
+            continue
+        if not tr or tr.startswith("❌"):
+            continue
+        parts = re.split(r"\s*<<<\s*SUB_SEP\s*>>>\s*", tr.strip())
+        if len(parts) == len(batch):
+            for idx_pos, part_text in zip(batch, parts):
+                cleaned = part_text.strip()
+                if cleaned:
+                    translated_bodies[idx_pos] = cleaned
+
+    out_blocks = []
+    for i, (idx_line, ts_line, _orig) in enumerate(cues):
+        out_blocks.append(f"{idx_line}\n{ts_line}\n{translated_bodies[i]}")
+    return "\n\n".join(out_blocks) + "\n"

@@ -34,6 +34,7 @@ from .menus import (
     btn_yt_global_req,
     btn_yt_link_vid_req,
     btn_yt_link_mp3_req,
+    btn_yt_subtitle_req,
     btn_yt_top_videos_req,
     btn_yt_my_cache_req,
     btn_yt_cache_search_title_req,
@@ -145,6 +146,7 @@ from handlers.states.youtube import (
     youtube_destination_callback,
     youtube_delivery_callback,
     youtube_quality_callback,
+    youtube_subtitle_callback,
 )
 from handlers.states.state_github import github_callback_handler
 from handlers.states.state_web_search import web_search_callback
@@ -220,6 +222,7 @@ def register_all_handlers(application):
         BTN_YT_GLOBAL: btn_yt_global_req,
         BTN_YT_LINK_VID: btn_yt_link_vid_req,
         BTN_YT_LINK_MP3: btn_yt_link_mp3_req,
+        BTN_YT_SUBTITLE: btn_yt_subtitle_req,
         BTN_YT_TOP_VIDEOS: btn_yt_top_videos_req,
         BTN_YT_CACHE_SEARCH_CHANNEL: btn_yt_cache_search_channel_req,
         BTN_YT_CACHE_SEARCH_TITLE: btn_yt_cache_search_title_req,
@@ -367,6 +370,9 @@ def register_all_handlers(application):
     )
     application.add_handler(
         CallbackQueryHandler(youtube_quality_callback, pattern="^ytqual_")
+    )
+    application.add_handler(
+        CallbackQueryHandler(youtube_subtitle_callback, pattern="^ytsub_")
     )
     application.add_handler(
         CallbackQueryHandler(yt_archive_callback, pattern=r"^ytarc_")

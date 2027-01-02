@@ -406,6 +406,12 @@ async def _handle_smart_youtube_video(
                     callback_data=f"ytfmt_audio_{token}",
                 )
             ],
+            [
+                InlineKeyboardButton(
+                    "📝 دانلود زیرنویس (SRT)",
+                    callback_data=f"ytfmt_sub_{token}",
+                )
+            ],
         ]
     )
     await update.message.reply_text(

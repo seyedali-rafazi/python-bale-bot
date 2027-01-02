@@ -4,6 +4,8 @@ from .callbacks import (
     youtube_destination_callback,
     youtube_delivery_callback,
     youtube_quality_callback,
+    youtube_subtitle_callback,
+    send_yt_subtitle_options,
 )
 
 __all__ = [
@@ -12,4 +14,6 @@ __all__ = [
     "youtube_destination_callback",
     "youtube_delivery_callback",
     "youtube_quality_callback",
+    "youtube_subtitle_callback",
+    "send_yt_subtitle_options",
 ]
