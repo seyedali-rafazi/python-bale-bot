@@ -226,6 +226,10 @@ async def on_startup(app):
 
     await init_db()
 
+    from core.limits import load_limit_overrides
+
+    await load_limit_overrides()
+
     await start_pinterest_workers()
 
     _chromium_maintenance_task = asyncio.create_task(chromium_maintenance_loop())

@@ -914,6 +914,92 @@ async def cmd_drain(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def cmd_setlimit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Dynamically change or reset Free/VIP daily limits for any section."""
+    chat_id = str(update.effective_chat.id)
+    if not is_admin_id(chat_id):
+        return
+
+    from core.limits import (
+        LIMIT_LABELS,
+        get_all_limits_snapshot,
+        reset_dynamic_limits,
+        resolve_limit_key,
+        set_dynamic_limit,
+    )
+
+    args = context.args or []
+    if not args:
+        lines = ["🎛 **محدودیت‌های فعلی بخش‌ها (رایگان / VIP):**\n"]
+        for item in get_all_limits_snapshot():
+            mark = " ✏️" if item["modified"] else ""
+            lines.append(
+                f"• {item['label']} (`{item['key']}`): رایگان **{item['free']}** | VIP **{item['vip']}**{mark}"
+            )
+        lines.append(
+            "\n📌 **مثال‌ها:**\n"
+            "• `/setlimit free yt 0` (خاموش کردن یوتیوب برای کاربران رایگان)\n"
+            "• `/setlimit vip yt 50` (تغییر سقف یوتیوب VIP به ۵۰)\n"
+            "• `/setlimit free ig 2` (تغییر اینستاگرام رایگان به ۲)\n"
+            "• `/setlimit reset` (بازگردانی همه به پیش‌فرض)\n"
+            "• `/setlimit reset yt` (بازگردانی فقط یوتیوب به پیش‌فرض)\n\n"
+            "نام‌های کوتاه: `yt`, `arc`, `ig`, `tt`, `music`, `sp`, `sc`, `x`, `rd`, `pin`, `tg`, `gh`, `kg`, `ai`, `web`"
+        )
+        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        return
+
+    cmd = args[0].strip().lower()
+    if cmd == "reset":
+        if len(args) >= 2:
+            key = resolve_limit_key(args[1])
+            if not key:
+                await update.message.reply_text(f"❌ بخش `{args[1]}` شناخته نشد.", parse_mode="Markdown")
+                return
+            await reset_dynamic_limits(key=key)
+            await update.message.reply_text(
+                f"♻️ محدودیت بخش **{LIMIT_LABELS.get(key, key)}** به مقدار پیش‌فرض بازگشت.",
+                parse_mode="Markdown",
+            )
+        else:
+            await reset_dynamic_limits()
+            await update.message.reply_text("♻️ تمام محدودیت‌ها به مقادیر پیش‌فرض بازگردانده شدند.")
+        return
+
+    if len(args) < 3 or cmd not in ("free", "vip"):
+        await update.message.reply_text(
+            "❌ فرمت اشتباه است. مثال:\n"
+            "`/setlimit free yt 0`\n"
+            "`/setlimit vip yt 30`\n"
+            "`/setlimit reset`",
+            parse_mode="Markdown",
+        )
+        return
+
+    key = resolve_limit_key(args[1])
+    if not key:
+        await update.message.reply_text(
+            f"❌ بخش `{args[1]}` شناخته نشد. برای دیدن لیست بخش‌ها `/setlimit` را بزنید.",
+            parse_mode="Markdown",
+        )
+        return
+
+    try:
+        val = int(args[2])
+        if val < 0:
+            raise ValueError("negative")
+    except ValueError:
+        await update.message.reply_text("❌ مقدار باید یک عدد صحیح ۰ یا بزرگ‌تر باشد.")
+        return
+
+    saved = await set_dynamic_limit(cmd, key, val)
+    tier_label = "رایگان 🆓" if cmd == "free" else "VIP 💎"
+    extra = " (غیرفعال برای این سطح 🚫)" if saved == 0 else ""
+    await update.message.reply_text(
+        f"✅ محدودیت **{LIMIT_LABELS.get(key, key)}** برای کاربران **{tier_label}** روی **{saved}** تنظیم شد.{extra}",
+        parse_mode="Markdown",
+    )
+
+
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     if not is_admin_id(chat_id):

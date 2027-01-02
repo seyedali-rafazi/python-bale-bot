@@ -61,6 +61,16 @@ from core.database.yt_blacklist import (
     remove_blocked_word,
     remove_channel_blacklist,
 )
+from core.limits import (
+    DEFAULT_FREE_LIMITS,
+    DEFAULT_VIP_LIMITS,
+    FREE_LIMITS,
+    LIMIT_LABELS,
+    VIP_LIMITS,
+    get_all_limits_snapshot,
+    reset_dynamic_limits,
+    set_dynamic_limit,
+)
 from core.state_manager import clear_state, set_state
 from core.disk_guard import (
     ACTIVE_FILE_MIN_AGE_SEC,
@@ -643,6 +653,7 @@ async def _render_limits_tools(query) -> None:
     )
     markup = InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("🎛 تنظیم لیمیت بخش‌ها (رایگان / VIP)", callback_data="adm_dyn_limits")],
             [InlineKeyboardButton(f"📺 یوتیوب: {yt_label}", callback_data="adm_toggle_yt")],
             [InlineKeyboardButton(f"📢 عضویت اجباری: {fj_label}", callback_data="adm_toggle_force_join")],
             [InlineKeyboardButton(f"🚧 Drain: {drain_label}", callback_data="adm_toggle_drain")],
@@ -650,6 +661,91 @@ async def _render_limits_tools(query) -> None:
             [InlineKeyboardButton("🔄 ریست محدودیت یک کاربر (/resetuser)", callback_data="adm_resetuser_ask")],
             [InlineKeyboardButton("♻️ ریست محدودیت همه کاربران (/resetlimits)", callback_data="adm_resetall_ask")],
             _back_home_row(),
+        ]
+    )
+    await _edit_or_send(query, text, markup)
+
+
+async def _render_dynamic_limits_menu(query) -> None:
+    items = get_all_limits_snapshot()
+    lines = [
+        "🎛 <b>تنظیم پویا لیمیت بخش‌ها (رایگان / VIP)</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "برای تغییر سقف هر بخش (مثلاً صفر کردن یوتیوب رایگان) روی آن کلیک کنید:",
+        "",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for it in items:
+        mark = " ✏️" if it["modified"] else ""
+        lines.append(
+            f"• {it['label']}: 🆓 <b>{it['free']}</b> | 💎 <b>{it['vip']}</b>{mark}"
+        )
+        pair.append(
+            InlineKeyboardButton(
+                f"{it['label']} ({it['free']}/{it['vip']})",
+                callback_data=f"adm_lim_edit_{it['key']}",
+            )
+        )
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+
+    rows.append(
+        [InlineKeyboardButton("♻️ بازگردانی همه به پیش‌فرض", callback_data="adm_lim_reset_all")]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🔙 محدودیت‌ها", callback_data="adm_limits_tools"),
+            InlineKeyboardButton("🏠 پنل مدیریت", callback_data="adm_home"),
+        ]
+    )
+    await _edit_or_send(query, "\n".join(lines), InlineKeyboardMarkup(rows))
+
+
+async def _render_single_limit_editor(query, key: str) -> None:
+    if key not in DEFAULT_FREE_LIMITS:
+        await _render_dynamic_limits_menu(query)
+        return
+    label = LIMIT_LABELS.get(key, key)
+    cur_f = FREE_LIMITS[key]
+    cur_v = VIP_LIMITS[key]
+    def_f = DEFAULT_FREE_LIMITS[key]
+    def_v = DEFAULT_VIP_LIMITS[key]
+    text = (
+        f"🎛 <b>تنظیم لیمیت {label}</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🆓 رایگان فعلی: <b>{cur_f}</b> (پیش‌فرض: {def_f})\n"
+        f"💎 VIP فعلی: <b>{cur_v}</b> (پیش‌فرض: {def_v})\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "مقدار <b>0</b> باعث غیرفعال شدن این بخش برای آن سطح کاربری می‌شود."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🆓 رایگان = 0 (خاموش)", callback_data=f"adm_lim_set_free_{key}_0"),
+                InlineKeyboardButton(f"🆓 پیش‌فرض ({def_f})", callback_data=f"adm_lim_set_free_{key}_{def_f}"),
+            ],
+            [
+                InlineKeyboardButton("🆓 رایگان -1", callback_data=f"adm_lim_step_free_{key}_-1"),
+                InlineKeyboardButton("🆓 رایگان +1", callback_data=f"adm_lim_step_free_{key}_1"),
+                InlineKeyboardButton("✏️ عدد دلخواه رایگان", callback_data=f"adm_lim_ask_free_{key}"),
+            ],
+            [
+                InlineKeyboardButton("💎 VIP = 0 (خاموش)", callback_data=f"adm_lim_set_vip_{key}_0"),
+                InlineKeyboardButton(f"💎 پیش‌فرض ({def_v})", callback_data=f"adm_lim_set_vip_{key}_{def_v}"),
+            ],
+            [
+                InlineKeyboardButton("💎 VIP -5", callback_data=f"adm_lim_step_vip_{key}_-5"),
+                InlineKeyboardButton("💎 VIP +5", callback_data=f"adm_lim_step_vip_{key}_5"),
+                InlineKeyboardButton("✏️ عدد دلخواه VIP", callback_data=f"adm_lim_ask_vip_{key}"),
+            ],
+            [
+                InlineKeyboardButton("🔙 لیست لیمیت‌ها", callback_data="adm_dyn_limits"),
+                InlineKeyboardButton("🏠 پنل مدیریت", callback_data="adm_home"),
+            ],
         ]
     )
     await _edit_or_send(query, text, markup)
@@ -1122,6 +1218,54 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
     # Limits & YouTube toggle
     if data == "adm_limits_tools":
         await _render_limits_tools(query)
+        return
+
+    if data == "adm_dyn_limits":
+        clear_state(admin_chat_id)
+        await _render_dynamic_limits_menu(query)
+        return
+
+    if data == "adm_lim_reset_all":
+        await reset_dynamic_limits()
+        await _render_dynamic_limits_menu(query)
+        return
+
+    if data.startswith("adm_lim_edit_"):
+        key = data[len("adm_lim_edit_"):]
+        await _render_single_limit_editor(query, key)
+        return
+
+    if data.startswith("adm_lim_set_"):
+        rest = data[len("adm_lim_set_"):]
+        # format: <tier>_<key>_<val>
+        tier, rem = rest.split("_", 1)
+        key, val_str = rem.rsplit("_", 1)
+        await set_dynamic_limit(tier, key, int(val_str))
+        await _render_single_limit_editor(query, key)
+        return
+
+    if data.startswith("adm_lim_step_"):
+        rest = data[len("adm_lim_step_"):]
+        tier, rem = rest.split("_", 1)
+        key, delta_str = rem.rsplit("_", 1)
+        cur = VIP_LIMITS[key] if tier == "vip" else FREE_LIMITS[key]
+        await set_dynamic_limit(tier, key, max(0, cur + int(delta_str)))
+        await _render_single_limit_editor(query, key)
+        return
+
+    if data.startswith("adm_lim_ask_"):
+        rest = data[len("adm_lim_ask_"):]
+        tier, key = rest.split("_", 1)
+        set_state(admin_chat_id, "waiting_adm_setlimit", tier=tier, key=key)
+        tier_label = "رایگان 🆓" if tier == "free" else "VIP 💎"
+        label = LIMIT_LABELS.get(key, key)
+        await _edit_or_send(
+            query,
+            f"✏️ عدد جدید برای <b>{label}</b> ({tier_label}) را ارسال کنید (۰ برای غیرفعال کردن):",
+            InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔙 بازگشت", callback_data=f"adm_lim_edit_{key}")]]
+            ),
+        )
         return
 
     if data == "adm_toggle_yt":
@@ -1606,6 +1750,32 @@ async def handle_admin_state(
             f"✅ <b>{size_mb} MB</b> به کاربر <code>{html.escape(uid)}</code> اضافه شد.\n"
             f"حجم کل جدید: <b>{updated.get('total_mb') or 0} MB</b>",
             reply_markup=back_kb,
+            parse_mode="HTML",
+        )
+        return
+
+    if step == "waiting_adm_setlimit":
+        tier = state_data.get("tier", "free")
+        key = state_data.get("key", "")
+        try:
+            val = int(text.strip())
+            if val < 0:
+                raise ValueError("negative")
+        except ValueError:
+            await update.message.reply_text("❌ لطفاً یک عدد صحیح ۰ یا بزرگ‌تر وارد کنید.")
+            return
+        clear_state(chat_id)
+        saved = await set_dynamic_limit(tier, key, val)
+        tier_label = "رایگان 🆓" if tier == "free" else "VIP 💎"
+        label = LIMIT_LABELS.get(key, key)
+        await update.message.reply_text(
+            f"✅ محدودیت <b>{html.escape(label)}</b> برای کاربران <b>{tier_label}</b> روی <b>{saved}</b> تنظیم شد.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🎛 بازگشت به بخش", callback_data=f"adm_lim_edit_{key}")],
+                    [InlineKeyboardButton("📋 لیست همه لیمیت‌ها", callback_data="adm_dyn_limits")],
+                ]
+            ),
             parse_mode="HTML",
         )
         return

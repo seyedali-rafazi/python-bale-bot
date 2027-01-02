@@ -118,6 +118,7 @@ from core.admin import (
     cmd_toggle_force_join,
     cmd_clean_disk,
     cmd_drain,
+    cmd_setlimit,
     cmd_resetuser,
     cmd_addvip_all,
     cmd_addcloud,
@@ -186,6 +187,7 @@ def register_all_handlers(application):
     application.add_handler(CommandHandler("forcejoin", cmd_toggle_force_join))
     application.add_handler(CommandHandler("cleandisk", cmd_clean_disk))
     application.add_handler(CommandHandler("drain", cmd_drain))
+    application.add_handler(CommandHandler("setlimit", cmd_setlimit))
     application.add_handler(CommandHandler("resetuser", cmd_resetuser))
     application.add_handler(CommandHandler("addvipall", cmd_addvip_all))
     application.add_handler(CommandHandler("addcloud", cmd_addcloud))

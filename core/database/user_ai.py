@@ -3,7 +3,7 @@
 
 import asyncio
 
-from core.limits import FREE_LIMITS, VIP_LIMITS
+from core.limits import FREE_LIMITS, VIP_LIMITS, get_limit
 from .counters import decrement_period_usage, get_period_usage, increment_period_usage
 from .utils import get_tehran_today
 from .vip import is_vip
@@ -14,7 +14,7 @@ AI_LIMIT_VIP = VIP_LIMITS["ai_chat"]
 
 async def get_user_ai_limit(user_id: str) -> int:
     vip = await is_vip(user_id)
-    return AI_LIMIT_VIP if vip else AI_LIMIT_FREE
+    return get_limit("ai_chat", 1 if vip else 0)
 
 
 async def get_ai_questions_today(user_id: str) -> int:
@@ -33,7 +33,7 @@ async def can_user_ask_ai(user_id: str) -> tuple[bool, int, int]:
         is_vip(user_id),
         get_ai_questions_today(user_id),
     )
-    limit = AI_LIMIT_VIP if vip else AI_LIMIT_FREE
+    limit = get_limit("ai_chat", 1 if vip else 0)
     return used < limit, used, limit
 
 

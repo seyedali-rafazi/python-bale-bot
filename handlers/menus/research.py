@@ -5,6 +5,7 @@ import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
+from core.limits import get_limit
 from core.state_manager import set_state
 from core.database import (
     get_kaggle_downloads,
@@ -45,7 +46,7 @@ async def btn_kaggle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_vip(user_id),
         get_kaggle_downloads(user_id),
     )
-    limit = KAGGLE_LIMIT_VIP if vip else KAGGLE_LIMIT_FREE
+    limit = get_limit("kaggle_download", 1 if vip else 0)
     remaining = max(0, limit - used)
     tier = "🌟 VIP" if vip else "رایگان"
 
@@ -81,13 +82,15 @@ async def btn_kaggle_popular_req(update: Update, context: ContextTypes.DEFAULT_T
         is_vip(user_id),
         get_kaggle_downloads(user_id),
     )
-    limit = KAGGLE_LIMIT_VIP if vip else KAGGLE_LIMIT_FREE
+    free_lim = get_limit("kaggle_download", 0)
+    vip_lim = get_limit("kaggle_download", 1)
+    limit = vip_lim if vip else free_lim
 
     if used >= limit:
         await update.message.reply_text(
             f"❌ محدودیت دانلود روزانه شما به اتمام رسیده است.\n"
-            f"کاربر رایگان: {KAGGLE_LIMIT_FREE} دانلود در روز\n"
-            f"کاربر VIP: {KAGGLE_LIMIT_VIP} دانلود در روز"
+            f"کاربر رایگان: {free_lim} دانلود در روز\n"
+            f"کاربر VIP: {vip_lim} دانلود در روز"
         )
         return
 

@@ -2,7 +2,7 @@
 # Per-user limits for fetching from the shared global YouTube cache.
 # Free: 2 per week (reset Saturday 00:00 Tehran). VIP: 20 per day.
 
-from core.limits import FREE_LIMITS, VIP_LIMITS
+from core.limits import FREE_LIMITS, VIP_LIMITS, get_limit
 from .counters import decrement_period_usage, get_period_usage, increment_period_usage
 from .utils import get_tehran_today, get_tehran_archive_week_key
 from .vip import is_vip
@@ -35,7 +35,7 @@ async def get_user_archive_limit(
     user_id: str, *, is_vip_status: int | bool | None = None
 ) -> int:
     vip = await is_vip(user_id) if is_vip_status is None else is_vip_status
-    return ARCHIVE_LIMIT_VIP if vip == 1 else ARCHIVE_LIMIT_FREE
+    return get_limit("yt_archive", 1 if vip == 1 else 0)
 
 
 async def get_archive_fetches_used(
@@ -62,7 +62,7 @@ async def can_user_fetch_from_archive(
 ) -> tuple[bool, int, int]:
     """Returns (allowed, used_in_period, limit)."""
     vip = await is_vip(user_id) if is_vip_status is None else is_vip_status
-    limit = ARCHIVE_LIMIT_VIP if vip == 1 else ARCHIVE_LIMIT_FREE
+    limit = get_limit("yt_archive", 1 if vip == 1 else 0)
     used = await get_archive_fetches_used(user_id, is_vip_status=vip)
     return used < limit, used, limit
 

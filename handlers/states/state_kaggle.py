@@ -22,6 +22,7 @@ import uuid
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
+from core.limits import get_limit
 from core.state_manager import StateCache, clear_state, set_state
 from core.task_utils import bounded_large_upload, get_file_size_async, load_input_file
 from handlers.utils import escape_markdown, safe_answer_query
@@ -142,12 +143,14 @@ async def process_kaggle_download(
     """
     # ── Re-check quota (someone else may have used the slot while in queue) ──
     vip, used = await asyncio.gather(is_vip(user_id), get_kaggle_downloads(user_id))
-    limit = KAGGLE_LIMIT_VIP if vip else KAGGLE_LIMIT_FREE
+    free_lim = get_limit("kaggle_download", 0)
+    vip_lim = get_limit("kaggle_download", 1)
+    limit = vip_lim if vip else free_lim
     if used >= limit:
         await context.bot.send_message(
             chat_id,
             "❌ محدودیت دانلود روزانه شما به اتمام رسیده است.\n"
-            f"(رایگان: {KAGGLE_LIMIT_FREE}/روز | VIP: {KAGGLE_LIMIT_VIP}/روز)",
+            f"(رایگان: {free_lim}/روز | VIP: {vip_lim}/روز)",
         )
         return
 
@@ -279,14 +282,16 @@ async def start_kaggle_dataset_download(
             is_vip(user_id),
             get_kaggle_downloads(user_id),
         )
-        limit = KAGGLE_LIMIT_VIP if vip else KAGGLE_LIMIT_FREE
+        free_lim = get_limit("kaggle_download", 0)
+        vip_lim = get_limit("kaggle_download", 1)
+        limit = vip_lim if vip else free_lim
         pending = _pending_kaggle_downloads.get(user_id, 0)
 
         if used + pending >= limit:
             await update.message.reply_text(
                 f"❌ محدودیت دانلود روزانه شما به اتمام رسیده است.\n"
-                f"کاربر رایگان: {KAGGLE_LIMIT_FREE} دانلود در روز\n"
-                f"کاربر VIP 🌟: {KAGGLE_LIMIT_VIP} دانلود در روز"
+                f"کاربر رایگان: {free_lim} دانلود در روز\n"
+                f"کاربر VIP 🌟: {vip_lim} دانلود در روز"
             )
             return
 
@@ -402,14 +407,16 @@ async def kaggle_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             is_vip(user_id),
             get_kaggle_downloads(user_id),
         )
-        limit = KAGGLE_LIMIT_VIP if vip else KAGGLE_LIMIT_FREE
+        free_lim = get_limit("kaggle_download", 0)
+        vip_lim = get_limit("kaggle_download", 1)
+        limit = vip_lim if vip else free_lim
         pending = _pending_kaggle_downloads.get(user_id, 0)
 
         if used + pending >= limit:
             await query.message.reply_text(
                 f"❌ محدودیت دانلود روزانه شما به اتمام رسیده است.\n"
-                f"کاربر رایگان: {KAGGLE_LIMIT_FREE} دانلود در روز\n"
-                f"کاربر VIP 🌟: {KAGGLE_LIMIT_VIP} دانلود در روز"
+                f"کاربر رایگان: {free_lim} دانلود در روز\n"
+                f"کاربر VIP 🌟: {vip_lim} دانلود در روز"
             )
             return
 
