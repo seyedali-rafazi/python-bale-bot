@@ -68,7 +68,14 @@ from core.disk_guard import (
     cleanup_downloads_sync,
     get_disk_usage_snapshot,
 )
-from core.task_utils import cancel_tracked_task_by_id, get_active_tasks_snapshot
+from core.task_utils import (
+    cancel_tracked_task_by_id,
+    disable_drain_mode,
+    enable_drain_mode,
+    get_active_tasks_snapshot,
+    get_drain_status,
+    is_draining,
+)
 from handlers.ensure_membership import (
     FORCE_JOIN_SETTING_KEY,
     get_membership_circuit_status,
@@ -223,12 +230,19 @@ async def _render_home(query) -> None:
         else "آماده"
     )
 
+    drain_line = (
+        f"🚧 حالت آماده ری‌استارت (Drain): <b>فعال (در انتظار اتمام {snap['total']} کار)</b>\n"
+        if is_draining()
+        else ""
+    )
+
     text = (
         "🛠 <b>پنل مدیریت ربات</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"👥 کل: <b>{total_users:,}</b> | 💎 VIP: <b>{vip_users:,}</b> | 🚫 بلاک: <b>{blocked_users:,}</b>\n"
         f"📺 دانلودر یوتیوب: <b>{yt_badge}</b>\n"
         f"📢 عضویت اجباری کانال: <b>{fj_badge}</b>\n"
+        f"{drain_line}"
         f"💾 فضای SSD آزاد: <b>{disk['free_gb']:.1f} / {disk['total_gb']:.1f} GB</b> ({disk['used_pct']:.0f}% پر)\n"
         f"⚙️ کارهای زنده در صف: <b>{snap['total']}</b> "
         f"(آپلود حجیم: {snap['upload_slots_in_use']}/{snap['upload_slots_max']})\n"
@@ -606,8 +620,14 @@ async def _render_limits_tools(query) -> None:
         get_setting(FORCE_JOIN_SETTING_KEY, "1"),
     )
     cb = get_membership_circuit_status()
+    drain = get_drain_status()
     yt_label = "فعال ✅ (کلیک برای غیرفعال‌سازی)" if yt_enabled != "0" else "غیرفعال ❌ (کلیک برای فعال‌سازی)"
     fj_label = "فعال ✅ (کلیک برای غیرفعال‌سازی)" if fj_enabled != "0" else "غیرفعال ❌ (کلیک برای فعال‌سازی)"
+    drain_label = (
+        f"فعال 🚧 (کار زنده: {drain['in_flight']} — کلیک برای لغو)"
+        if drain["draining"]
+        else "غیرفعال (کلیک برای آماده ری‌استارت)"
+    )
     cb_line = (
         f"\n⚡ مدار اختلال بله: <b>باز ({cb['remaining_sec']} ثانیه)</b>"
         if cb["open"]
@@ -617,13 +637,15 @@ async def _render_limits_tools(query) -> None:
         "🔒 <b>محدودیت‌ها، یوتیوب و عضویت اجباری</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"📺 دانلودر یوتیوب: <b>{'فعال ✅' if yt_enabled != '0' else 'غیرفعال ❌'}</b>\n"
-        f"📢 عضویت اجباری کانال: <b>{'فعال ✅' if fj_enabled != '0' else 'غیرفعال ❌'}</b>"
+        f"📢 عضویت اجباری کانال: <b>{'فعال ✅' if fj_enabled != '0' else 'غیرفعال ❌'}</b>\n"
+        f"🚧 حالت آماده ری‌استارت (Drain): <b>{'فعال 🚧' if drain['draining'] else 'غیرفعال ✅'}</b>"
         f"{cb_line}"
     )
     markup = InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(f"📺 یوتیوب: {yt_label}", callback_data="adm_toggle_yt")],
             [InlineKeyboardButton(f"📢 عضویت اجباری: {fj_label}", callback_data="adm_toggle_force_join")],
+            [InlineKeyboardButton(f"🚧 Drain: {drain_label}", callback_data="adm_toggle_drain")],
             [InlineKeyboardButton("🧹 پاک‌سازی ایمن فایل‌های موقت SSD", callback_data="adm_clean_disk")],
             [InlineKeyboardButton("🔄 ریست محدودیت یک کاربر (/resetuser)", callback_data="adm_resetuser_ask")],
             [InlineKeyboardButton("♻️ ریست محدودیت همه کاربران (/resetlimits)", callback_data="adm_resetall_ask")],
@@ -1115,6 +1137,14 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await set_setting(FORCE_JOIN_SETTING_KEY, new_val)
         if new_val == "1":
             reset_membership_circuit()
+        await _render_limits_tools(query)
+        return
+
+    if data == "adm_toggle_drain":
+        if is_draining():
+            disable_drain_mode()
+        else:
+            enable_drain_mode(bot=context.bot, notify_chat_id=admin_chat_id)
         await _render_limits_tools(query)
         return
 

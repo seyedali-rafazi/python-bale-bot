@@ -16,7 +16,11 @@ from telegram.ext import (
 
 from core.database import init_db, close_db
 from core.admin import stop_broadcast
-from core.task_utils import cancel_tracked_tasks
+from core.task_utils import (
+    cancel_tracked_tasks,
+    is_draining,
+    should_send_drain_notice,
+)
 
 from services.http_client import (
     init_http_session,
@@ -119,6 +123,34 @@ async def ignore_old_updates(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if user and not user.is_bot:
         if not await check_anti_flood(user.id, max_messages=10, window_sec=3):
             logger.warning("🚫 Anti-flood triggered for user %s, dropping update.", user.id)
+            raise ApplicationHandlerStop()
+
+    # لایه ۴: حالت Drain / آماده ری‌استارت (مسدود کردن درخواست جدید کاربران، عبور ادمین و پرداخت‌ها)
+    if is_draining():
+        from core.admin import is_admin_id
+
+        is_payment = bool(
+            getattr(update, "pre_checkout_query", None)
+            or (update.message and getattr(update.message, "successful_payment", None))
+        )
+        if not is_payment and (not user or not is_admin_id(user.id)):
+            uid = user.id if user else 0
+            if update.callback_query:
+                try:
+                    await update.callback_query.answer(
+                        "🔧 ربات در حال بروزرسانی است؛ لطفاً ۱ تا ۲ دقیقه دیگر امتحان کنید.",
+                        show_alert=True,
+                    )
+                except Exception:
+                    pass
+            elif update.message and should_send_drain_notice(uid):
+                try:
+                    await update.message.reply_text(
+                        "🔧 ربات در حال بروزرسانی و تکمیل دانلودهای فعلی است.\n"
+                        "لطفاً ۱ تا ۲ دقیقه دیگر دوباره امتحان کنید."
+                    )
+                except Exception:
+                    pass
             raise ApplicationHandlerStop()
 
 

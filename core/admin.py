@@ -857,6 +857,63 @@ async def cmd_clean_disk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_drain(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Toggle/manage Drain Mode so admin can safely restart after active uploads finish."""
+    chat_id = str(update.effective_chat.id)
+    if not is_admin_id(chat_id):
+        return
+
+    from core.task_utils import (
+        disable_drain_mode,
+        enable_drain_mode,
+        get_drain_status,
+        is_draining,
+    )
+
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if arg in ("status", "info"):
+        st = get_drain_status()
+        state_txt = "فعال 🚧 (درخواست جدید مسدود)" if st["draining"] else "غیرفعال ✅ (حالت عادی)"
+        await update.message.reply_text(
+            f"🚧 **وضعیت حالت آماده ری‌استارت (Drain):** {state_txt}\n"
+            f"⚙️ کارهای زنده در حال اجرا: {st['in_flight']} (آپلود حجیم: {st['upload_slots_in_use']})\n"
+            f"(استفاده: `/drain` یا `/drain on|off|status`)"
+        )
+        return
+
+    should_enable = (
+        True
+        if arg in ("on", "1", "start", "enable")
+        else False
+        if arg in ("off", "0", "stop", "disable")
+        else (not is_draining())
+    )
+
+    if should_enable:
+        st = enable_drain_mode(bot=context.bot, notify_chat_id=chat_id)
+        if st["in_flight"] == 0:
+            await update.message.reply_text(
+                "🚧 **حالت آماده ری‌استارت (Drain) فعال شد.**\n\n"
+                "✅ در حال حاضر هیچ پروسه یا آپلودی در حال اجرا نیست (کارهای زنده: 0).\n"
+                "همین الان می‌توانید با خیال راحت ربات را ری‌استارت کنید.\n"
+                "(برای بازگشت به حالت عادی: `/drain off`)"
+            )
+        else:
+            await update.message.reply_text(
+                "🚧 **حالت آماده ری‌استارت (Drain) فعال شد.**\n\n"
+                f"⏳ تعداد کارهای زنده در حال اجرا: **{st['in_flight']}**\n"
+                "درخواست‌های جدید کاربران موقتاً متوقف شد و کارهای فعلی بدون قطعی ادامه می‌دهند.\n"
+                "به محض اینکه همه کارها تمام شوند، به شما پیام می‌دهم.\n"
+                "(برای لغو: `/drain off`)"
+            )
+    else:
+        st = disable_drain_mode()
+        await update.message.reply_text(
+            "✅ **حالت آماده ری‌استارت (Drain) غیرفعال شد.**\n"
+            f"ربات مجدداً درخواست‌های کاربران را می‌پذیرد. (کارهای زنده: {st['in_flight']})"
+        )
+
+
 async def cmd_resetuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = str(update.effective_chat.id)
     if not is_admin_id(chat_id):

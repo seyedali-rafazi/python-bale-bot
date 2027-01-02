@@ -23,6 +23,16 @@ MAX_CONCURRENT_LARGE_UPLOADS = max(
 )
 _large_upload_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LARGE_UPLOADS)
 
+# Graceful shutdown & admin Drain Mode state
+GRACEFUL_SHUTDOWN_DRAIN_SEC = max(
+    0.0, float(os.getenv("GRACEFUL_SHUTDOWN_DRAIN_SEC", "120"))
+)
+_draining: bool = False
+_drain_started_at: float = 0.0
+_drain_watcher_task: Optional[asyncio.Task] = None
+_drain_notified_chats: dict[str, float] = {}
+_DRAIN_USER_NOTICE_COOLDOWN_SEC = 20.0
+
 
 @asynccontextmanager
 async def bounded_large_upload():
@@ -136,13 +146,141 @@ def cancel_tracked_task_by_id(task_seq: int) -> bool:
     return True
 
 
-async def cancel_tracked_tasks(timeout: float = 10.0) -> None:
-    """Cancel and await all active tracked background tasks during shutdown."""
+def is_draining() -> bool:
+    """Return True when admin Drain Mode (maintenance/pre-restart) is active."""
+    return _draining
+
+
+def should_send_drain_notice(user_id: str | int) -> bool:
+    """Rate-limit maintenance notices per user while Drain Mode is active."""
+    now = time.monotonic()
+    uid = str(user_id)
+    last = _drain_notified_chats.get(uid, 0.0)
+    if now - last < _DRAIN_USER_NOTICE_COOLDOWN_SEC:
+        return False
+    _drain_notified_chats[uid] = now
+    if len(_drain_notified_chats) > 5000:
+        cutoff = now - _DRAIN_USER_NOTICE_COOLDOWN_SEC
+        stale = [k for k, ts in _drain_notified_chats.items() if ts < cutoff]
+        for k in stale:
+            _drain_notified_chats.pop(k, None)
+    return True
+
+
+def get_in_flight_work_count() -> int:
+    """Count all live tracked background tasks plus active upload slots."""
+    snap = get_active_tasks_snapshot(limit=1)
+    pending = snap["total"]
+    uploads = snap["upload_slots_in_use"]
+    return max(pending, uploads)
+
+
+def get_drain_status() -> dict:
+    """Return current Drain Mode status and live task count."""
+    elapsed = max(0.0, time.monotonic() - _drain_started_at) if _draining and _drain_started_at else 0.0
+    snap = get_active_tasks_snapshot(limit=10)
+    return {
+        "draining": _draining,
+        "elapsed_sec": int(elapsed),
+        "active_tasks": snap["total"],
+        "upload_slots_in_use": snap["upload_slots_in_use"],
+        "in_flight": max(snap["total"], snap["upload_slots_in_use"]),
+        "tasks": snap["tasks"],
+    }
+
+
+async def _watch_drain_completion(bot, notify_chat_id: str | int) -> None:
+    """Wait until all in-flight tasks finish, then notify admin it's safe to restart."""
+    global _drain_watcher_task
+    try:
+        while _draining:
+            if get_in_flight_work_count() == 0:
+                if bot is not None and notify_chat_id:
+                    try:
+                        await bot.send_message(
+                            chat_id=notify_chat_id,
+                            text=(
+                                "✅ تمام پروسه‌ها و آپلودهای در حال اجرا با موفقیت تمام شدند! (کارهای زنده: 0)\n"
+                                "اکنون می‌توانید با خیال راحت ربات را ری‌استارت کنید.\n"
+                                "(برای بازگشت به حالت عادی بدون ری‌استارت: /drain off)"
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to send drain-complete notice to admin: %s", exc)
+                return
+            await asyncio.sleep(2.0)
+    except asyncio.CancelledError:
+        return
+    finally:
+        if _drain_watcher_task is asyncio.current_task():
+            _drain_watcher_task = None
+
+
+def enable_drain_mode(bot=None, notify_chat_id: str | int | None = None) -> dict:
+    """Enable Drain Mode: block new user requests, let active tasks finish, notify admin when 0."""
+    global _draining, _drain_started_at, _drain_watcher_task
+    _draining = True
+    if not _drain_started_at:
+        _drain_started_at = time.monotonic()
+    _drain_notified_chats.clear()
+
+    if _drain_watcher_task is not None and not _drain_watcher_task.done():
+        _drain_watcher_task.cancel()
+
+    status = get_drain_status()
+    if bot is not None and notify_chat_id and status["in_flight"] > 0:
+        try:
+            loop = asyncio.get_running_loop()
+            _drain_watcher_task = loop.create_task(
+                _watch_drain_completion(bot, notify_chat_id),
+                name="drain_mode_watcher",
+            )
+        except RuntimeError:
+            _drain_watcher_task = None
+    return status
+
+
+def disable_drain_mode() -> dict:
+    """Disable Drain Mode and resume accepting user requests."""
+    global _draining, _drain_started_at, _drain_watcher_task
+    _draining = False
+    _drain_started_at = 0.0
+    _drain_notified_chats.clear()
+    if _drain_watcher_task is not None and not _drain_watcher_task.done():
+        _drain_watcher_task.cancel()
+    _drain_watcher_task = None
+    return get_drain_status()
+
+
+async def cancel_tracked_tasks(
+    timeout: float = 10.0,
+    drain_timeout: float | None = None,
+) -> None:
+    """
+    Gracefully wait for active tracked background tasks to finish (up to drain_timeout),
+    then cancel any remaining tasks during shutdown.
+    """
+    if _drain_watcher_task is not None and not _drain_watcher_task.done():
+        _drain_watcher_task.cancel()
+
     pending = [t for t in list(_tracked_tasks) if not t.done()]
     if not pending:
         return
 
-    logger.info("Cancelling %d tracked background task(s) on shutdown...", len(pending))
+    wait_sec = GRACEFUL_SHUTDOWN_DRAIN_SEC if drain_timeout is None else max(0.0, drain_timeout)
+    if wait_sec > 0:
+        logger.info(
+            "⏳ Graceful shutdown: waiting up to %.0fs for %d active task(s) to finish...",
+            wait_sec,
+            len(pending),
+        )
+        _done, still_pending = await asyncio.wait(pending, timeout=wait_sec)
+        pending = [t for t in still_pending if not t.done()]
+        if not pending:
+            logger.info("✅ All active background tasks finished cleanly before shutdown.")
+            return
+
+    logger.info("Cancelling %d remaining tracked background task(s) on shutdown...", len(pending))
     for task in pending:
         task.cancel()
 
